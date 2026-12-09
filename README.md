@@ -122,10 +122,13 @@ fx.Options(
 )
 ```
 
-Each named connection has independent options, health state and breaker.
+Each named connection has its own options and breaker.
 It is also available in the unordered `group:"pgfx"` value group and carries
 its name in `DB.Name()`. The native pool is not a separate Fx dependency;
 access it through `DB.Pool`.
+
+To monitor a named pool, register `PingModuleFor` separately with the same name.
+For the example above, add `pgfx.PingModuleFor("replica")` to `fx.Options`.
 
 Without Fx, call `MakeDB(ctx, cfg, opts...)` and `defer db.Close()` after checking
 the error. `WithStartupPing()` then pings before returning and closes the pool

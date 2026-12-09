@@ -38,6 +38,29 @@ func TestMakeDBPostgres(t *testing.T) {
 	}
 }
 
+func TestMakeDBExplicitStartupPing(t *testing.T) {
+	if len(os.Getenv("PGFX_TEST_HOST")) == 0 {
+		t.Skip("PGFX_TEST_HOST is not set")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	var acquisitions int
+	db, err := MakeDB(ctx, pgfx.WithStartupPing(), pgfx.WithPrepareConn(func(context.Context, *pgx.Conn) (bool, error) {
+		acquisitions++
+		return true, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+
+	if acquisitions != 1 {
+		t.Fatalf("startup ping acquired a connection %d times, want 1", acquisitions)
+	}
+}
+
 func TestMakeDBPingFailure(t *testing.T) {
 	if len(os.Getenv("PGFX_TEST_HOST")) == 0 {
 		t.Skip("PGFX_TEST_HOST is not set")
