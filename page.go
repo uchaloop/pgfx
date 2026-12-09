@@ -13,8 +13,8 @@ import (
 // pageCapacity caps the list capacity reserved from Bounds.Limit.
 const pageCapacity = 1000
 
-// collectPage checks the page contract, reads one page and, when the page lies
-// past the end of a non-empty result, reads the total from the first row.
+// collectPage checks the page contract, reads one page and, when a positive offset
+// yields no rows, checks the first page for the total.
 func collectPage[T any](ctx context.Context, q querier, sql string, args pgx.NamedArgs, spec page.Spec) (page.Result[T], error) {
 	var (
 		b     page.Bounds

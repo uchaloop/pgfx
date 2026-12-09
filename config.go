@@ -29,45 +29,37 @@ const defaultPostgresPort uint16 = 5432
 // Host and Database must be supplied by the deployment. User and Password are
 // optional: when empty they fall back to libpq's defaults (PGUSER / the OS user,
 // and PGPASSWORD / .pgpass).
-// EnvPrefix declares POSTGRES_ for loaders that support type prefixes.
 type Config struct {
 	// Host is the endpoint as "host" or "host:port". A port in the string wins;
 	// when omitted, 5432 applies. IPv6 with a port must be bracketed
 	// ("[::1]:5433").
-	Host string `env:"HOST,notEmpty" envDescription:"PostgreSQL host or host:port; port defaults to 5432."`
+	Host string `env:"POSTGRES_HOST,nonempty" envDoc:"PostgreSQL host or host:port; port defaults to 5432."`
 
 	// Database is the PostgreSQL database name.
-	Database string `env:"DATABASE,notEmpty" envDescription:"PostgreSQL database name."`
+	Database string `env:"POSTGRES_DATABASE,nonempty" envDoc:"PostgreSQL database name."`
 
 	// User is the PostgreSQL role. When empty, libpq selects its default.
-	User string `env:"USER" envDescription:"PostgreSQL role; unset or empty uses PGUSER or the operating system user."`
+	User string `env:"POSTGRES_USER" envDoc:"PostgreSQL role; unset or empty uses PGUSER or the operating system user."`
 
 	// Password holds the application-supplied secret. When empty, libpq may use
 	// PGPASSWORD or .pgpass.
-	Password secret.Secret `env:"PASSWORD" envDescription:"PostgreSQL password; unset or empty allows PGPASSWORD or .pgpass."`
+	Password secret.Secret `env:"POSTGRES_PASSWORD" envDoc:"PostgreSQL password; unset or empty allows PGPASSWORD or .pgpass."`
 
 	// AppName is reported as application_name in pg_stat_activity.
-	AppName string `env:"APP_NAME" envDescription:"Application name reported in pg_stat_activity."`
+	AppName string `env:"POSTGRES_APP_NAME" envDoc:"Application name reported in pg_stat_activity."`
 
 	// TLS configures libpq transport security.
-	TLS TLSConfig `envPrefix:"TLS_"`
+	TLS TLSConfig `env:"prefix=POSTGRES_TLS_"`
 
 	// Pool configures pgxpool sizing and connection lifetimes.
-	Pool PoolConfig `envPrefix:"POOL_"`
-
-	// Health controls optional Fx shutdown after sustained pool unavailability.
-	Health HealthConfig `envPrefix:"HEALTH_"`
+	Pool PoolConfig `env:"prefix=POSTGRES_POOL_"`
 
 	// Timeouts configures connection timeouts.
-	Timeouts TimeoutConfig `envPrefix:"TIMEOUTS_"`
+	Timeouts TimeoutConfig `env:"prefix=POSTGRES_TIMEOUTS_"`
 
 	// Breaker enables a per-connection circuit breaker; disabled by default.
-	Breaker BreakerConfig `envPrefix:"BREAKER_"`
+	Breaker BreakerConfig `env:"prefix=POSTGRES_BREAKER_"`
 }
-
-// EnvPrefix declares the default environment prefix for compatible loaders.
-// Named instances compose their instance prefix with this prefix.
-func (Config) EnvPrefix() string { return "POSTGRES_" }
 
 // TLSConfig holds the libpq TLS settings.
 type TLSConfig struct {
@@ -77,63 +69,63 @@ type TLSConfig struct {
 	// SECURITY: "prefer"/"allow" fall back to unencrypted and never verify the
 	// server certificate; "require" encrypts but still does not verify it. Use
 	// "verify-full" with RootCert for MITM protection.
-	Mode string `env:"MODE" envDescription:"TLS mode: disable, allow, prefer, require, verify-ca or verify-full; unset uses the libpq default."`
+	Mode string `env:"MODE" envDoc:"TLS mode: disable, allow, prefer, require, verify-ca or verify-full; unset uses the libpq default."`
 
 	// Cert is the path to the client certificate.
-	Cert string `env:"CERT" envDescription:"Path to the TLS client certificate."`
+	Cert string `env:"CERT" envDoc:"Path to the TLS client certificate."`
 
 	// Key is the path to the client private key.
-	Key string `env:"KEY" envDescription:"Path to the TLS client private key."`
+	Key string `env:"KEY" envDoc:"Path to the TLS client private key."`
 
 	// RootCert is the path to the trusted root certificate.
-	RootCert string `env:"ROOT_CERT" envDescription:"Path to the trusted TLS root certificate."`
+	RootCert string `env:"ROOT_CERT" envDoc:"Path to the trusted TLS root certificate."`
 
 	// ServerName overrides the TLS server name used for verification.
-	ServerName string `env:"SERVER_NAME" envDescription:"TLS server name used for certificate verification."`
+	ServerName string `env:"SERVER_NAME" envDoc:"TLS server name used for certificate verification."`
 }
 
 // PoolConfig holds pgxpool sizing and connection-lifecycle settings. Zero values
 // leave the pgxpool defaults in place.
 type PoolConfig struct {
 	// MaxConns is the maximum pool size.
-	MaxConns int32 `env:"MAX_CONNS" envDescription:"Maximum pool connections; zero keeps the pgxpool default."`
+	MaxConns int32 `env:"MAX_CONNS" envDoc:"Maximum pool connections; zero keeps the pgxpool default."`
 
 	// MinConns is the minimum number of connections maintained by the pool.
-	MinConns int32 `env:"MIN_CONNS" envDescription:"Minimum pool connections; zero keeps the pgxpool default."`
+	MinConns int32 `env:"MIN_CONNS" envDoc:"Minimum pool connections; zero keeps the pgxpool default."`
 
 	// MinIdleConns is the minimum number of idle connections maintained by the
 	// pool.
-	MinIdleConns int32 `env:"MIN_IDLE_CONNS" envDescription:"Minimum idle pool connections; zero keeps the pgxpool default."`
+	MinIdleConns int32 `env:"MIN_IDLE_CONNS" envDoc:"Minimum idle pool connections; zero keeps the pgxpool default."`
 
 	// MaxConnLifetime is the maximum lifetime of a connection.
-	MaxConnLifetime time.Duration `env:"MAX_CONN_LIFETIME" envDescription:"Maximum connection lifetime; zero keeps the pgxpool default."`
+	MaxConnLifetime time.Duration `env:"MAX_CONN_LIFETIME" envDoc:"Maximum connection lifetime; zero keeps the pgxpool default."`
 
 	// MaxConnLifetimeJitter randomizes connection expiry to avoid synchronized
 	// reconnects.
-	MaxConnLifetimeJitter time.Duration `env:"MAX_CONN_LIFETIME_JITTER" envDescription:"Random connection lifetime adjustment; zero keeps the pgxpool default."`
+	MaxConnLifetimeJitter time.Duration `env:"MAX_CONN_LIFETIME_JITTER" envDoc:"Random connection lifetime adjustment; zero keeps the pgxpool default."`
 
 	// MaxConnIdleTime is the maximum time a connection may remain idle.
-	MaxConnIdleTime time.Duration `env:"MAX_CONN_IDLE_TIME" envDescription:"Maximum connection idle time; zero keeps the pgxpool default."`
+	MaxConnIdleTime time.Duration `env:"MAX_CONN_IDLE_TIME" envDoc:"Maximum connection idle time; zero keeps the pgxpool default."`
 
 	// HealthPeriod controls how often pgxpool checks idle connections.
-	HealthPeriod time.Duration `env:"HEALTH_PERIOD" envDescription:"Interval between idle connection health checks; zero keeps the pgxpool default."`
+	HealthPeriod time.Duration `env:"HEALTH_PERIOD" envDoc:"Interval between idle connection health checks; zero keeps the pgxpool default."`
 }
 
 // TimeoutConfig holds connection timeouts.
 type TimeoutConfig struct {
 	// Connect bounds establishing a single connection. Zero leaves the pgx
 	// default.
-	Connect time.Duration `env:"CONNECT" envDescription:"Connection establishment timeout; zero keeps the pgx default."`
+	Connect time.Duration `env:"CONNECT" envDoc:"Connection establishment timeout; zero keeps the pgx default."`
 
 	// Statement is sent as the statement_timeout startup parameter in whole
 	// milliseconds. Zero sends nothing. PgBouncer in transaction pooling mode
 	// rejects or ignores startup parameters: leave it zero there and set the
 	// timeout on the server role instead.
-	Statement time.Duration `env:"STATEMENT" envDescription:"Statement timeout sent as a startup parameter; zero sends nothing. Leave zero behind PgBouncer transaction pooling."`
+	Statement time.Duration `env:"STATEMENT" envDoc:"Statement timeout sent as a startup parameter; zero sends nothing. Leave zero behind PgBouncer transaction pooling."`
 
 	// LockWait is sent as the lock_timeout startup parameter in whole
 	// milliseconds, with the same rules as Statement.
-	LockWait time.Duration `env:"LOCK_WAIT" envDescription:"Lock wait timeout sent as a startup parameter; zero sends nothing. Leave zero behind PgBouncer transaction pooling."`
+	LockWait time.Duration `env:"LOCK_WAIT" envDoc:"Lock wait timeout sent as a startup parameter; zero sends nothing. Leave zero behind PgBouncer transaction pooling."`
 }
 
 // Validate checks what the values mean, once a loader has supplied them: every
@@ -142,7 +134,7 @@ type TimeoutConfig struct {
 func (cfg Config) Validate() error {
 	var errs validate.Errors
 
-	// These overlap the notEmpty tags on purpose. A tag speaks to a deployment -
+	// These overlap the nonempty tags on purpose. A tag speaks to a deployment -
 	// it names the variable and fires before anything is built - while this
 	// speaks to any caller, including one that builds a Config in Go and never
 	// goes near a loader.
@@ -155,25 +147,14 @@ func (cfg Config) Validate() error {
 	errs.Require(len(cfg.Database) != 0, "database is required")
 
 	errs.Require(cfg.Pool.MaxConns >= 0, "pool.max_conns must not be negative")
-	errs.Require(cfg.Pool.MinConns >= 0, "pool.min_conns must not be negative")
-	errs.Require(
-		cfg.Pool.MaxConns <= 0 || cfg.Pool.MinConns <= cfg.Pool.MaxConns,
-		"pool.min_conns must not exceed pool.max_conns",
-	)
+	errs.Require(cfg.Pool.HealthPeriod >= 0, "pool.health_period must not be negative")
+	errs.Require(cfg.Pool.MinConns >= 0 || cfg.Pool.MinIdleConns >= 0, "pool.min_conns and pool.min_idle_conns must not both be negative")
 	errs.Require(cfg.Timeouts.Connect >= 0, "timeouts.connect must not be negative")
 	errs.Require(isMillisecondTimeout(cfg.Timeouts.Statement), "timeouts.statement must be zero or at least 1ms")
 	errs.Require(isMillisecondTimeout(cfg.Timeouts.LockWait), "timeouts.lock_wait must be zero or at least 1ms")
 	errs.Require(cfg.Breaker.Failures >= 0, "breaker.failures must not be negative")
 	errs.Require(cfg.Breaker.OpenFor >= 0, "breaker.open_for must not be negative")
 	errs.Require(cfg.Breaker.Failures == 0 || cfg.Breaker.OpenFor > 0, "breaker.open_for must be positive when breaker.failures is set")
-
-	if cfg.Health.IsEnabled {
-		errs.Require(cfg.Health.Interval > 0, "health.interval must be positive")
-		errs.Require(cfg.Health.Timeout > 0, "health.timeout must be positive")
-		errs.Require(cfg.Health.FailureAfter > 0, "health.failure_after must be positive")
-		errs.Require(cfg.Health.Timeout <= cfg.Health.Interval, "health.timeout must not exceed health.interval")
-		errs.Require(cfg.Health.FailureAfter >= cfg.Health.Interval, "health.failure_after must not be less than health.interval")
-	}
 
 	return errs.Err()
 }
@@ -215,9 +196,6 @@ func resolveEndpoint(endpoint string) (string, uint16, error) {
 // poolConfig builds a *pgxpool.Config from cfg and the runtime opts. The
 // password is set on the connection config directly, never placed in the DSN.
 func (cfg Config) poolConfig(opts *options) (*pgxpool.Config, error) {
-	if err := validateHealthSQLStates(opts.healthSQLStates); err != nil {
-		return nil, err
-	}
 
 	host, port, err := resolveEndpoint(cfg.Host)
 	if err != nil {
@@ -310,37 +288,46 @@ func (cfg Config) poolConfig(opts *options) (*pgxpool.Config, error) {
 		poolCfg.ConnConfig.Fallbacks = nil
 	}
 
-	wrapHealthConnectHooks(poolCfg)
+	// Service-file defaults can also supply pool settings. Check the effective
+	// values before pgxpool starts its background health worker.
+	if poolCfg.HealthCheckPeriod <= 0 {
+		return nil, errors.New("effective pool.health_period must be positive")
+	}
+	if poolCfg.MinConns < 0 && poolCfg.MinIdleConns < 0 {
+		return nil, errors.New("effective pool.min_conns and pool.min_idle_conns must not both be negative")
+	}
+
+	wrapConnectHooks(poolCfg)
 
 	return poolCfg, nil
 }
 
 func applyPoolLimits(poolCfg *pgxpool.Config, pool PoolConfig) {
-	if pool.MaxConns > 0 {
+	if pool.MaxConns != 0 {
 		poolCfg.MaxConns = pool.MaxConns
 	}
 
-	if pool.MinConns > 0 {
+	if pool.MinConns != 0 {
 		poolCfg.MinConns = pool.MinConns
 	}
 
-	if pool.MinIdleConns > 0 {
+	if pool.MinIdleConns != 0 {
 		poolCfg.MinIdleConns = pool.MinIdleConns
 	}
 
-	if pool.MaxConnLifetime > 0 {
+	if pool.MaxConnLifetime != 0 {
 		poolCfg.MaxConnLifetime = pool.MaxConnLifetime
 	}
 
-	if pool.MaxConnLifetimeJitter > 0 {
+	if pool.MaxConnLifetimeJitter != 0 {
 		poolCfg.MaxConnLifetimeJitter = pool.MaxConnLifetimeJitter
 	}
 
-	if pool.MaxConnIdleTime > 0 {
+	if pool.MaxConnIdleTime != 0 {
 		poolCfg.MaxConnIdleTime = pool.MaxConnIdleTime
 	}
 
-	if pool.HealthPeriod > 0 {
+	if pool.HealthPeriod != 0 {
 		poolCfg.HealthCheckPeriod = pool.HealthPeriod
 	}
 }

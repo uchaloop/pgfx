@@ -347,12 +347,19 @@ func TestTxFetchPageIntegration(t *testing.T) {
 		ID int64 `db:"id"`
 	}
 
-	err := db.Transaction(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx *pgfx.Tx) error {
+	err := db.Transaction(ctx, pgx.TxOptions{}, func(tx *pgfx.Tx) error {
+		if _, err := tx.Exec(ctx, "CREATE TEMP TABLE page_tx_items (id bigint) ON COMMIT DROP"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO page_tx_items SELECT generate_series(1,10)"); err != nil {
+			return err
+		}
+
 		const query = `
 			SELECT
 				id,
 				count(*) OVER () AS total
-			FROM generate_series(1::bigint, 10) AS items(id)
+			FROM page_tx_items
 			ORDER BY id
 			LIMIT @limit
 			OFFSET @offset

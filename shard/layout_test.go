@@ -3,10 +3,12 @@ package shard_test
 import (
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/uchaloop/confmaker/v3"
 	"github.com/uchaloop/pgfx/shard"
 )
 
@@ -210,7 +212,14 @@ func TestLayoutConfigValidate(t *testing.T) {
 	_, makeErr := shard.MakeLayout(invalid)
 	validateErr := invalid.Validate()
 
-	if validateErr == nil || validateErr.Error() != makeErr.Error() {
+	if !errors.Is(makeErr, shard.ErrLayout) {
+		t.Fatalf("MakeLayout error = %v, want ErrLayout", makeErr)
+	}
+	if !errors.Is(validateErr, shard.ErrLayout) {
+		t.Fatalf("Validate error = %v, want ErrLayout", validateErr)
+	}
+
+	if validateErr.Error() != makeErr.Error() {
 		t.Fatalf("Validate = %v, MakeLayout = %v", validateErr, makeErr)
 	}
 
@@ -220,9 +229,45 @@ func TestLayoutConfigValidate(t *testing.T) {
 	}
 }
 
-func TestLayoutConfigEnvPrefix(t *testing.T) {
-	if prefix := (shard.LayoutConfig{}).EnvPrefix(); prefix != "SHARDS_" {
-		t.Fatalf("EnvPrefix = %q", prefix)
+func TestLayoutConfigManifest(t *testing.T) {
+	fields := map[string]struct{ key, format string }{
+		"Version": {key: "SHARDS_VERSION", format: "text"},
+		"Buckets": {key: "SHARDS_BUCKETS", format: "text"},
+		"Nodes":   {key: "SHARDS_NODES", format: "json"},
+		"Ranges":  {key: "SHARDS_RANGES", format: "json"},
+	}
+
+	for _, tc := range []struct{ name, prefix string }{{}, {name: "example", prefix: "EXAMPLE_"}} {
+		m, err := confmaker.Manifest[shard.LayoutConfig](tc.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if len(m.Configs) != 1 || m.Configs[0].InstanceName != tc.name || len(m.Configs[0].Variables) != len(fields) {
+			t.Fatalf("unexpected manifest: %+v", m)
+		}
+
+		for _, v := range m.Configs[0].Variables {
+			want, ok := fields[v.FieldPath]
+			if !ok || v.Name != tc.prefix+want.key || v.Format != want.format || len(v.Description) == 0 {
+				t.Errorf("registration %q: unexpected field %+v", tc.name, v)
+			}
+		}
+	}
+}
+
+func TestLayoutConfigLoadJSONFromEnv(t *testing.T) {
+	t.Setenv("SHARDS_VERSION", "7")
+	t.Setenv("SHARDS_BUCKETS", "4")
+	t.Setenv("SHARDS_NODES", `["a:a-master|a-replica","b:b-master"]`)
+	t.Setenv("SHARDS_RANGES", `["a:0-1","a>b:2","b:3"]`)
+	cfg, err := confmaker.Load[shard.LayoutConfig]("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := shard.LayoutConfig{Version: 7, Buckets: 4, Nodes: parseNodes(t, "a:a-master|a-replica;b:b-master"), Ranges: parseRanges(t, "a:0-1;a>b:2;b:3")}
+	if !reflect.DeepEqual(cfg, want) {
+		t.Fatalf("loaded %+v, want %+v", cfg, want)
 	}
 }
 

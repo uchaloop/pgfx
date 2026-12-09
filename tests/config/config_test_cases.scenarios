@@ -1,0 +1,184 @@
+Feature: Environment variables, validation, and pool configuration for pgfx.Config
+
+  # TestConfigManifest, TestConfigEveryFieldSupportsEnvironmentInput
+  Scenario Outline: The manifest lists the effective environment key for every registered field
+    Given Config has the registration <registration>
+    When the application requests the manifest without loading environment variables
+    Then each of the 22 fields has a description and an effective key with the prefix <prefix>
+    And Password is marked secret and Host and Database are marked nonempty
+
+    Examples:
+      | registration                 | prefix            |
+      | unnamed                      | POSTGRES_         |
+      | replica                      | REPLICA_POSTGRES_ |
+      | postgres with WithPrefix("") | POSTGRES_         |
+
+  # TestConfigLoadEnv
+  Scenario: Load top-level and nested settings from the environment
+    Given the environment contains POSTGRES_HOST=db:6543, POSTGRES_DATABASE=app, POSTGRES_USER=reader, and POSTGRES_APP_NAME=orders
+    And a test POSTGRES_PASSWORD is set and POSTGRES_TLS_MODE=require
+    And POSTGRES_POOL_MAX_CONNS=12, POSTGRES_TIMEOUTS_CONNECT=1500ms, POSTGRES_BREAKER_FAILURES=2, and POSTGRES_BREAKER_OPEN_FOR=5s
+    When confmaker loads the unnamed Config
+    Then Host, Database, User, and AppName match the supplied strings and Password contains the supplied secret
+    And TLS.Mode is require, Pool.MaxConns is 12, and Timeouts.Connect is 1500ms
+    And Breaker.Failures is 2 and Breaker.OpenFor is 5s
+
+  # TestConfigNamedEnv
+  Scenario Outline: Loading uses the keys for the selected registration
+    Given POSTGRES_HOST=base and REPLICA_POSTGRES_HOST=replica
+    And the corresponding DATABASE keys are set for both prefixes
+    When confmaker loads <registration>
+    Then Config.Host is <host>
+
+    Examples:
+      | registration                | host    |
+      | replica                     | replica |
+      | replica with WithPrefix("") | base    |
+
+  # TestConfigInvalidEnv
+  Scenario Outline: The loader rejects invalid input
+    Given the environment contains valid Host and Database values
+    When the loader reads the environment with <change>
+    Then loading fails
+
+    Examples:
+      | change                                          |
+      | POSTGRES_HOST explicitly set to an empty string |
+      | POSTGRES_DATABASE missing                       |
+      | POSTGRES_POOL_MAX_CONNS=many                    |
+      | POSTGRES_TIMEOUTS_CONNECT=soon                  |
+
+  # TestResolveEndpoint
+  Scenario Outline: The address determines the connection host and port
+    Given the database is set and Host is <address>
+    When the application validates Config and builds the connection parameters if the address is valid
+    Then it receives <result>
+
+    Examples:
+      | address          | result                    |
+      | db               | db and port 5432          |
+      | 192.168.1.1:6000 | 192.168.1.1 and port 6000 |
+      | ::1              | ::1 and port 5432         |
+      | [::1]:6543       | ::1 and port 6543         |
+      | [::1             | an address error          |
+      | db:65536         | a port error              |
+      | db:x             | a port error              |
+      | :5432            | a missing host error      |
+
+  # TestConfigValidateReportsEveryProblem
+  Scenario: Validate reports multiple independent errors in one call
+    Given Host is db:x, Database is empty, MaxConns is -1, and Connect is -1s
+    When the application calls Config.Validate
+    Then the result reports all four problems in any order
+
+  # TestValidateTimeouts, TestConfigValidate, TestBreakerConfigValidate
+  Scenario Outline: Validation checks configuration limits
+    Given Host=db, Database=app, User and Password are empty, and the remaining fields have their zero values
+    When the application calls Validate with <condition>
+    Then the result is <result>
+
+    Examples:
+      | condition                                              | result   |
+      | all values left at their defaults                      | success  |
+      | Statement and LockWait both set to 1ms                 | success  |
+      | Statement or LockWait set to a value between 0 and 1ms | an error |
+      | a negative Connect value                               | an error |
+      | Failures=1 and OpenFor=0                               | an error |
+      | Failures=1 and OpenFor=1s                              | success  |
+
+  # TestPoolConfigAppliesEveryPoolLimit, TestPoolConfigZeroPoolLimitsKeepPgxDefaults
+  Scenario Outline: Pool settings map to pgxpool parameters
+    Given the seven Pool fields have <values> in the same isolated environment
+    When the application builds the pool configuration
+    Then MaxConns, MinConns, MinIdleConns, connection lifetime, lifetime jitter, idle time, and the health check interval match <source>
+
+    Examples:
+      | values                         | source                                              |
+      | distinct positive values       | the Config.Pool values                              |
+      | zero values (all fields unset) | the native pgxpool settings in the same environment |
+
+  # TestConfigNativePoolValues
+  Scenario Outline: Valid nonzero settings retain their values in the pgxpool configuration
+    Given Host=db, Database=app, and Config.Pool contains <settings>
+    When the application validates Config and builds the pool configuration
+    Then both validation and configuration succeed
+    And each explicitly set pgxpool field has the specified value
+    And fields set to zero in Config.Pool retain the native defaults for the same environment
+
+    Examples:
+      | settings                    |
+      | MinConns=3, MaxConns=3      |
+      | MinConns=3, MaxConns=2      |
+      | MinConns=-1, MinIdleConns=0 |
+      | MinConns=0, MinIdleConns=-1 |
+      | MaxConnLifetime=-1s         |
+      | MaxConnLifetimeJitter=-1s   |
+      | MaxConnIdleTime=-1s         |
+
+  # TestMakeDBRejectsUnsafePool
+  Scenario Outline: Unsafe or invalid settings produce an error before the pool starts
+    Given Host=db, Database=app, and Config.Pool contains <settings>
+    When the application passes Config to MakeDB
+    Then MakeDB returns a nil DB and a configuration error
+
+    Examples:
+      | settings                     |
+      | MaxConns=-1                  |
+      | HealthPeriod=-1ns            |
+      | MinConns=-1, MinIdleConns=-1 |
+
+  # TestPoolConfigTimeouts
+  Scenario: The pool receives the connection timeout and session parameters in the expected units
+    Given AppName=orders, Connect=1500ms, Statement=1900us, and LockWait=2s
+    When the application builds the pool configuration
+    Then ConnectTimeout is 1500ms and application_name is orders
+    And statement_timeout is the string "1" and lock_timeout is the string "2000"
+
+  # TestPoolConfigOmitsZeroTimeouts
+  Scenario: Zero server timeouts add no startup parameters
+    Given the native configuration specifies no server timeouts and Statement and LockWait are both zero
+    When the application builds the pool configuration
+    Then RuntimeParams contains neither statement_timeout nor lock_timeout
+
+  # TestRuntimeParamOverridesStatementTimeout
+  Scenario: An explicit runtime option overrides a parameter from Config
+    Given Config sets Statement=1s and the application supplies WithRuntimeParam("statement_timeout", "9")
+    When the application builds the pool configuration
+    Then the effective value of statement_timeout is "9"
+
+  # TestPassfileUsesEffectiveIdentity, TestConfigMasksPassword
+  Scenario Outline: Password selection uses the effective user and database and hides the password in formatted output
+    Given the passfile contains different passwords for different roles and databases
+    When the pool configuration is built under the following condition: <condition>
+    Then the connection uses <password>
+    And the selected password appears in neither ConnString() nor Config formatted with %+v
+
+    Examples:
+      | condition                                                          | password                                      |
+      | User, Password, and PGPASSWORD are empty and PGUSER is set         | the passfile password for PGUSER and Database |
+      | User and Database are set to values containing a space and a quote | the passfile password for that pair           |
+      | Password is empty and PGPASSWORD is set                            | the value of PGPASSWORD                       |
+      | Config.Password and PGPASSWORD are both set                        | the value of Config.Password                  |
+
+  # TestConfigTLSServerName
+  Scenario Outline: The primary TLS configuration uses the specified server name
+    Given TLS.ServerName=db.internal, the mode is <mode>, and WithTLS is absent
+    When the application builds the pool configuration in an environment with no external TLS settings
+    Then <result>
+
+    Examples:
+      | mode    | result                                                       |
+      | require | the primary TLS configuration uses db.internal as ServerName |
+      | disable | the primary connection has no TLS configuration              |
+
+  # TestTLSOverrideSkipsFileConfiguration, TestTLSOverrideLastOptionWins, TestTLSWithoutOverrideStillValidatesFiles
+  Scenario Outline: An explicit TLS option controls pool configuration
+    Given Config specifies verify-full and a missing root certificate file
+    When the pool configuration is built with <options>
+    Then <result>
+
+    Examples:
+      | options                                         | result                                                                |
+      | no WithTLS option                               | configuration fails and no pool is created                            |
+      | WithTLS with a TLS configuration                | the supplied TLS configuration is used and the fallback list is empty |
+      | WithTLS with a TLS configuration, then with nil | TLS is disabled and the fallback list is empty                        |

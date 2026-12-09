@@ -17,9 +17,9 @@ import (
 	"go.uber.org/fx"
 )
 
-func TestHealthSQLStateConnectError(t *testing.T) {
-	cfg := makeHealthIntegrationConfig(t)
-	cfg.Database = "pgfx_missing_health_policy_database"
+func TestPingSQLStateConnectError(t *testing.T) {
+	cfg := makePingIntegrationConfig(t)
+	cfg.Database = "pgfx_missing_ping_database"
 	poolCfg, err := cfg.poolConfig(makeOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -38,48 +38,22 @@ func TestHealthSQLStateConnectError(t *testing.T) {
 	if state := SQLState(err); state != "3D000" {
 		t.Fatalf("SQLSTATE = %q", state)
 	}
-	if category, _ := classifyHealthError(err, nil); len(category) != 0 {
-		t.Fatal("ConnectError bypassed SQLSTATE policy")
-	}
-	if category, code := classifyHealthError(err, DefaultHealthSQLStates()); category != "sqlstate" || code != "3D000" {
-		t.Fatalf("classification = %q, %q", category, code)
-	}
 }
 
-func TestHealthSQLStateNamedPools(t *testing.T) {
-	cfg := makeHealthIntegrationConfig(t)
-	cfg.Health.Timeout = 100 * time.Millisecond
-	cfg.Health.Interval = 100 * time.Millisecond
-	cfg.Health.FailureAfter = 300 * time.Millisecond
-	var stage atomic.Int32
-	var primaryChecks, replicaChecks atomic.Int32
-	hook := func(isPrimary bool) Option {
-		return WithPrepareConn(func(context.Context, *pgx.Conn) (bool, error) {
-			if stage.Load() == 0 {
-				return true, nil
+func TestPingSQLStateNamedPools(t *testing.T) {
+	cfg := makePingIntegrationConfig(t)
+	var failPrimary atomic.Bool
+	var primary, replica *Ping
+	app := fx.New(fx.NopLogger, fx.Supply(cfg, fx.Annotate(cfg, fx.ResultTags(`name:"replica"`))),
+		MakeModule(WithPrepareConn(func(context.Context, *pgx.Conn) (bool, error) {
+			if failPrimary.Load() {
+				return true, &pgconn.PgError{Code: "08P01"}
 			}
-
-			if isPrimary {
-				primaryChecks.Add(1)
-				if stage.Load() == 2 {
-					return true, &pgconn.PgError{Code: "57P03"}
-				}
-
-				return true, &pgconn.PgError{Code: "53300"}
-			}
-			replicaChecks.Add(1)
-
-			return true, &pgconn.PgError{Code: "57P03"}
-		})
-	}
-	app := fx.New(
-		fx.NopLogger,
-		HealthModule,
-		fx.Supply(cfg, fx.Annotate(cfg, fx.ResultTags(`name:"replica"`))),
-		MakeModule(WithHealthSQLStates("57P03"), hook(true)),
-		MakeModuleFor("replica", WithHealthSQLStates("53300"), hook(false)),
-		fx.Invoke(fx.Annotate(func(*DB, *DB) {}, fx.ParamTags(``, `name:"replica"`))),
-	)
+			return true, nil
+		})), MakeModuleFor("replica", WithPrepareConn(func(context.Context, *pgx.Conn) (bool, error) { return true, &pgconn.PgError{Code: "53300"} })),
+		PingModuleFor("", WithPingInterval(100*time.Millisecond), WithPingTimeout(100*time.Millisecond)),
+		PingModuleFor("replica", WithPingInterval(100*time.Millisecond), WithPingTimeout(100*time.Millisecond)),
+		fx.Invoke(fx.Annotate(func(p, r *Ping) { primary, replica = p, r }, fx.ParamTags("", `name:"replica"`))))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := app.Start(ctx); err != nil {
@@ -93,36 +67,19 @@ func TestHealthSQLStateNamedPools(t *testing.T) {
 		}
 	}()
 
-	signal := app.Wait()
-	stage.Store(1)
-	select {
-	case <-signal:
-		t.Fatal("policy leaked between named connections")
-	case <-time.After(time.Second):
-	}
-	if primaryChecks.Load() < 2 || replicaChecks.Load() < 2 {
-		t.Fatal("monitors did not run")
-	}
-
-	stage.Store(2)
-	select {
-	case result := <-signal:
-		if result.ExitCode != 1 {
-			t.Fatalf("exit code = %d", result.ExitCode)
-		}
-	case <-ctx.Done():
-		t.Fatal("matching SQLSTATE did not trigger shutdown")
-	}
+	waitForAvailability(t, ctx, replica, true)
+	waitForAvailability(t, ctx, primary, false)
+	failPrimary.Store(true)
+	waitForAvailability(t, ctx, primary, true)
 }
 
-func TestHealthSQLStateStartupNotFiltered(t *testing.T) {
-	cfg := makeHealthIntegrationConfig(t)
+func TestPingSQLStateStartupNotFiltered(t *testing.T) {
+	cfg := makePingIntegrationConfig(t)
 	var connection *DB
 	app := fx.New(
 		fx.NopLogger,
-		HealthModule,
 		fx.Supply(cfg),
-		MakeModule(WithStartupPing(), WithHealthSQLStates(), WithPrepareConn(func(context.Context, *pgx.Conn) (bool, error) {
+		MakeModule(WithStartupPing(), WithPrepareConn(func(context.Context, *pgx.Conn) (bool, error) {
 			return true, &pgconn.PgError{Code: "53300"}
 		})),
 		fx.Populate(&connection),
@@ -133,7 +90,7 @@ func TestHealthSQLStateStartupNotFiltered(t *testing.T) {
 	err := app.Start(ctx)
 	if err == nil {
 		_ = app.Stop(ctx)
-		t.Fatal("startup ignored SQLSTATE")
+		t.Fatal("startup accepted a failed ping")
 	}
 	if SQLState(err) != "53300" {
 		t.Fatalf("startup error: %v", err)
@@ -143,31 +100,27 @@ func TestHealthSQLStateStartupNotFiltered(t *testing.T) {
 	}
 }
 
-func TestHealthConnectHookErrors(t *testing.T) {
+func TestPingConnectHookErrors(t *testing.T) {
 	for _, hook := range []string{"AfterConnect", "ValidateConnect", "AfterNetConnect"} {
 		t.Run(hook, func(t *testing.T) {
 			for _, tc := range []struct {
-				name     string
-				err      error
-				category string
-				code     string
+				name string
+				err  error
 			}{
 				{name: "unknown", err: errors.New("application hook failed")},
 				{
-					name:     "selected SQLSTATE",
-					err:      &pgconn.PgError{Code: "57P03"},
-					category: "sqlstate",
-					code:     "57P03",
+					name: "57P03",
+					err:  &pgconn.PgError{Code: "57P03"},
 				},
-				{name: "ignored SQLSTATE", err: &pgconn.PgError{Code: "53300"}},
-				{name: "transport", err: io.EOF, category: "connection"},
-				{name: "network", err: &net.OpError{Op: "dial", Err: errors.New("connection refused")}, category: "connection"},
-				{name: "TLS", err: tls.RecordHeaderError{}, category: "tls"},
-				{name: "timeout", err: context.DeadlineExceeded, category: "timeout"},
-				{name: "joined", err: errors.Join(errors.New("application hook failed"), io.EOF), category: "connection"},
+				{name: "53300", err: &pgconn.PgError{Code: "53300"}},
+				{name: "transport", err: io.EOF},
+				{name: "network", err: &net.OpError{Op: "dial", Err: errors.New("connection refused")}},
+				{name: "TLS", err: tls.RecordHeaderError{}},
+				{name: "timeout", err: context.DeadlineExceeded},
+				{name: "joined", err: errors.Join(errors.New("application hook failed"), io.EOF)},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					cfg := makeHealthIntegrationConfig(t)
+					cfg := makePingIntegrationConfig(t)
 					db, err := MakeDB(t.Context(), cfg, WithBeforeConnect(func(_ context.Context, cfg *pgx.ConnConfig) error {
 						callback := func(context.Context, *pgconn.PgConn) error { return tc.err }
 
@@ -197,25 +150,14 @@ func TestHealthConnectHookErrors(t *testing.T) {
 					if _, isOK := errors.AsType[*pgconn.ConnectError](err); !isOK {
 						t.Fatalf("expected ConnectError, got %T", err)
 					}
-
-					category, code := classifyHealthError(err, DefaultHealthSQLStates())
-					if category != tc.category || code != tc.code {
-						t.Fatalf(
-							"classification = (%q, %q), want (%q, %q)",
-							category,
-							code,
-							tc.category,
-							tc.code,
-						)
-					}
 				})
 			}
 		})
 	}
 }
 
-func TestHealthTLSRefusal(t *testing.T) {
-	cfg := makeHealthIntegrationConfig(t)
+func TestPingTLSRefusal(t *testing.T) {
+	cfg := makePingIntegrationConfig(t)
 	db, err := MakeDB(
 		t.Context(),
 		cfg,
@@ -251,8 +193,5 @@ func TestHealthTLSRefusal(t *testing.T) {
 	err = db.Ping(ctx)
 	if _, isOK := errors.AsType[*pgconn.ConnectError](err); !isOK {
 		t.Fatalf("expected ConnectError, got %v", err)
-	}
-	if category, _ := classifyHealthError(err, nil); len(category) == 0 {
-		t.Fatal("TLS refusal was ignored")
 	}
 }

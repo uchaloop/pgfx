@@ -59,7 +59,7 @@ Bound batch sizes and operation deadlines in the calling service.
 
 `fx.go` configures two shards with non-overlapping bucket ranges. To add
 shards, supply named configurations/modules and ranges covering all buckets. Enable `Config.Breaker` on every referenced connection.
-Health shutdown is disabled here, so a shard outage cannot stop the application.
+This example installs no service shutdown rule for shard availability.
 Startup is lazy; add `WithStartupPing()` when availability must be checked.
 Queries issued directly through DB still need an `Attempt` to obey the breaker.
 
@@ -73,23 +73,5 @@ change log. Batch compaction and stale-version rejection can skip intermediate
 versions. Each shard commits independently; the application owns retries and
 cross-shard reconciliation.
 
-## Verify
-
-With the variables above, run:
-
-```sh
-go test -race -count=1 -timeout=2m -tags=integration -v ./examples/sharding
-PGFX_SHARD_DOCKER_CONTAINER='your-disposable-container' \
-  go test -race -count=1 -timeout=2m -tags=integration \
-  -run '^TestShardDockerRecovery$' -v ./examples/sharding
-```
-
-The first command tests transactions, partial delivery and Fx with one pooled
-connection per shard. The second command **stops and starts the specified Docker
-container**. It must be a disposable server matching `PGFX_TEST_HOST_B`; never
-point it at a shared database. It checks lazy startup, explicit startup Ping,
-isolation of the healthy shard, breaker refusal and recovery of the same pool.
-The tests create unique schemas and remove them afterwards. Do not run the
-Docker outage test concurrently with other tests using those servers.
-
-See [CONTRIBUTING](../../CONTRIBUTING.md) for the full library checks.
+For integration checks against two PostgreSQL instances, including the optional
+Docker outage test, see [CONTRIBUTING](../../CONTRIBUTING.md).

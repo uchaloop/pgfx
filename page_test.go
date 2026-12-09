@@ -18,8 +18,10 @@ type pageItem struct {
 func TestCollectPage(t *testing.T) {
 	ctx := context.Background()
 	args := pgx.NamedArgs{"tenant": "a"}
+	calls := 0
 	rows := makeFakeRows([]string{"id", "total"}, []any{int64(1), int64(5)}, []any{int64(2), int64(5)})
 	q := queryProbe(func(_ context.Context, _ string, gotArgs ...any) (pgx.Rows, error) {
+		calls++
 		want := pgx.NamedArgs{"tenant": "a", "limit": int64(2), "offset": int64(0)}
 		if len(gotArgs) != 1 || !reflect.DeepEqual(gotArgs[0], want) {
 			t.Fatalf("args = %v", gotArgs)
@@ -28,38 +30,66 @@ func TestCollectPage(t *testing.T) {
 		return rows, nil
 	})
 
-	got, err := collectPage[pageItem](ctx, q, "select @limit, @offset", args, page.Bounds{Limit: 2})
+	got, err := collectPage[pageItem](ctx, q, "select @limit, @offset", args, &page.Bounds{Limit: 2})
 	if err != nil || !reflect.DeepEqual(got, page.Result[pageItem]{List: []pageItem{{ID: 1}, {ID: 2}}, Total: 5}) {
 		t.Fatalf("got %+v, %v", got, err)
 	}
 
-	if len(args) != 1 || !rows.isClosed {
+	if calls != 1 || !reflect.DeepEqual(args, pgx.NamedArgs{"tenant": "a"}) || !rows.isClosed {
 		t.Fatalf("args = %v, closed = %v", args, rows.isClosed)
 	}
 }
 
 func TestCollectPagePastTheEnd(t *testing.T) {
-	var bounds []pgx.NamedArgs
-
-	q := queryProbe(func(_ context.Context, _ string, args ...any) (pgx.Rows, error) {
-		named := args[0].(pgx.NamedArgs)
-		bounds = append(bounds, pgx.NamedArgs{"limit": named["limit"], "offset": named["offset"]})
-
-		if named["offset"] == int64(0) {
-			return makeFakeRows([]string{"id", "total"}, []any{int64(1), int64(5)}), nil
-		}
-
-		return makeFakeRows([]string{"id", "total"}), nil
-	})
-
-	got, err := collectPage[pageItem](context.Background(), q, "select @limit, @offset", nil, page.Bounds{Limit: 2, Offset: 10})
-	if err != nil || got.List == nil || len(got.List) != 0 || got.Total != 5 {
-		t.Fatalf("got %+v, %v", got, err)
+	limits, err := page.MakeLimits(1, 10, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pager, err := page.MakePager(limits, page.SortConfig{Tie: "id"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := pager.Resolve(6, 2, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	want := []pgx.NamedArgs{{"limit": int64(2), "offset": int64(10)}, {"limit": int64(1), "offset": int64(0)}}
-	if !reflect.DeepEqual(bounds, want) {
-		t.Fatalf("bounds = %v", bounds)
+	const sql = "select id, total from items where a=@tenant or b=@tenant order by @order limit @limit offset @offset"
+	const boundSQL = "select id, total from items where a=$3 or b=$3 order by id ASC limit $1 offset $2"
+
+	for _, tc := range []struct {
+		name  string
+		total int64
+	}{
+		{"past last row", 5}, {"empty dataset", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			filters := pgx.NamedArgs{"tenant": "a"}
+			want := [][]any{{int64(2), int64(10), "a"}, {int64(1), int64(0), "a"}}
+			var calls int
+			var opened []*fakeRows
+			q := queryProbe(func(gotCtx context.Context, query string, args ...any) (pgx.Rows, error) {
+				if gotCtx != ctx || query != boundSQL || calls >= len(want) || !reflect.DeepEqual(args, want[calls]) {
+					t.Fatalf("call %d: query %q, args %v", calls+1, query, args)
+				}
+				calls++
+				rows := makeFakeRows([]string{"id", "total"})
+				if calls == 2 && tc.total > 0 {
+					rows.values = [][]any{{int64(1), tc.total}}
+				}
+				opened = append(opened, rows)
+				return rows, nil
+			})
+
+			got, err := collectPage[pageItem](ctx, q, sql, filters, &spec)
+			if err != nil || got.List == nil || len(got.List) != 0 || got.Total != tc.total || calls != 2 {
+				t.Fatalf("result=%+v err=%v calls=%d", got, err, calls)
+			}
+			if !opened[0].isClosed || !opened[1].isClosed || !reflect.DeepEqual(filters, pgx.NamedArgs{"tenant": "a"}) {
+				t.Fatal("rows left open or filter arguments modified")
+			}
+		})
 	}
 }
 
@@ -78,15 +108,33 @@ func TestCollectPageEmpty(t *testing.T) {
 }
 
 func TestCollectPageRejectsBeforeQuery(t *testing.T) {
-	q := fakeQuerier{err: errors.New("query ran")}
+	q := queryProbe(func(context.Context, string, ...any) (pgx.Rows, error) {
+		t.Fatal("unexpected Query")
+		return nil, nil
+	})
+	limits, err := page.MakeLimits(1, 2, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pager, err := page.MakePager(limits, page.SortConfig{Tie: "id"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection, err := pager.Resolve(1, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sql = "select @filter order by @order limit @limit offset @offset"
 
 	for _, tc := range []struct {
 		name   string
 		sql    string
 		args   pgx.NamedArgs
-		bounds page.Bounds
+		bounds page.Spec
 		want   string
 	}{
+		{name: "missing filter", sql: sql, bounds: selection, want: "missing page query argument"},
+		{name: "reserved order", sql: sql, args: pgx.NamedArgs{"order": "id"}, bounds: selection, want: "page args must not set order"},
 		{name: "no offset", sql: "select @limit", bounds: page.Bounds{Limit: 1}, want: "page query must use @limit and @offset"},
 		{name: "no limit", sql: "select @offset", bounds: page.Bounds{Limit: 1}, want: "page query must use @limit and @offset"},
 		{name: "limit arg", sql: "select @limit, @offset", args: pgx.NamedArgs{"limit": 1}, bounds: page.Bounds{Limit: 1}, want: "page args must not set limit or offset"},
@@ -106,20 +154,66 @@ func TestCollectPageRejectsBeforeQuery(t *testing.T) {
 func TestCollectPageRequiresTotal(t *testing.T) {
 	rows := makeFakeRows([]string{"id"}, []any{int64(1)})
 
-	_, err := collectPage[pageItem](context.Background(), fakeQuerier{rows: rows}, "select @limit, @offset", nil, page.Bounds{Limit: 1})
-	if err == nil || err.Error() != "page query must end with a total column" || !rows.isClosed {
+	got, err := collectPage[pageItem](context.Background(), fakeQuerier{rows: rows}, "select @limit, @offset", nil, page.Bounds{Limit: 1})
+	if got.List != nil || got.Total != 0 || err == nil || err.Error() != "page query must end with a total column" || !rows.isClosed {
 		t.Fatalf("got %v, closed = %v", err, rows.isClosed)
 	}
 }
 
-func TestCollectPageReturnsQueryError(t *testing.T) {
-	queryErr := errors.New("syntax error")
-	rows := makeFakeRows(nil)
-	rows.err = queryErr
+type failingPageRows struct {
+	*fakeRows
+	failure  error
+	failScan bool
+}
 
-	_, err := collectPage[pageItem](context.Background(), fakeQuerier{rows: rows}, "select @limit, @offset", nil, page.Bounds{Limit: 1})
-	if !errors.Is(err, queryErr) {
-		t.Fatalf("got %v", err)
+func (r *failingPageRows) Next() bool {
+	if r.index == 1 {
+		if r.failScan {
+			r.scanErr = r.failure
+		} else {
+			r.err = r.failure
+		}
+	}
+	return r.fakeRows.Next()
+}
+
+func TestCollectPageReturnsQueryError(t *testing.T) {
+	failure := errors.New("page failure")
+	for _, stage := range []string{"query", "metadata", "scan", "iteration", "second query"} {
+		t.Run(stage, func(t *testing.T) {
+			rows := makeFakeRows([]string{"id", "total"}, []any{int64(1), int64(2)}, []any{int64(2), int64(2)})
+			calls := 0
+			q := queryProbe(func(context.Context, string, ...any) (pgx.Rows, error) {
+				calls++
+				switch stage {
+				case "query":
+					return nil, failure
+				case "metadata":
+					rows.fields = nil
+					rows.err = failure
+				case "scan", "iteration":
+					return &failingPageRows{rows, failure, stage == "scan"}, nil
+				case "second query":
+					if calls == 2 {
+						return nil, failure
+					}
+					rows.values = nil
+				}
+				return rows, nil
+			})
+
+			got, err := collectPage[pageItem](t.Context(), q, "select @limit, @offset", nil, page.Bounds{Limit: 2, Offset: 2})
+			if !errors.Is(err, failure) || got.List != nil || got.Total != 0 {
+				t.Fatalf("result=%+v err=%v", got, err)
+			}
+			wantCalls := 1
+			if stage == "second query" {
+				wantCalls = 2
+			}
+			if calls != wantCalls || stage != "query" && !rows.isClosed {
+				t.Fatalf("calls=%d closed=%v", calls, rows.isClosed)
+			}
+		})
 	}
 }
 

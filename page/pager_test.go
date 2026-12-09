@@ -20,22 +20,24 @@ func TestPagerPolicy(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name  string
-		size  int
-		keys  []string
-		limit int64
-		order string
+		name   string
+		number int
+		offset int64
+		size   int
+		keys   []string
+		limit  int64
+		order  string
 	}{
 		{name: "defaults", limit: 20, order: "o.id ASC"},
 		{
-			name:  "first recognized field",
+			name: "first recognized field", number: 3, offset: 10,
 			size:  1,
 			keys:  []string{"bad", " NAME : DeSc", "officeID"},
 			limit: 5,
 			order: "o.name DESC, o.id DESC",
 		},
 		{
-			name:  "maximum size",
+			name: "maximum size", number: 3, offset: 200,
 			size:  101,
 			keys:  []string{"officeID:unknown"},
 			limit: 100,
@@ -43,14 +45,14 @@ func TestPagerPolicy(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, err := p.Resolve(2, tc.size, tc.keys)
+			s, err := p.Resolve(tc.number, tc.size, tc.keys)
 			if err != nil {
 				t.Fatal(err)
 			}
 
 			b, order := s.PageParts()
-			if b.Limit != tc.limit || b.Offset != tc.limit {
-				t.Fatalf("bounds = %+v, want limit and offset %d", b, tc.limit)
+			if b.Limit != tc.limit || b.Offset != tc.offset {
+				t.Fatalf("bounds = %+v, want limit %d and offset %d", b, tc.limit, tc.offset)
 			}
 
 			if order != tc.order {
@@ -101,6 +103,10 @@ func TestPagerOffsetOverflow(t *testing.T) {
 }
 
 func TestInvalidLimits(t *testing.T) {
+	if _, err := (Limits{}).Bounds(1, 1); !errors.Is(err, ErrBounds) {
+		t.Fatal(err)
+	}
+
 	if _, err := MakeLimits(0, 1, 1); err == nil {
 		t.Fatal("invalid limits accepted")
 	}
@@ -164,6 +170,17 @@ func TestMaxOffset(t *testing.T) {
 	if _, err := base.Bounds(7, 20); err != nil {
 		t.Fatal(err)
 	}
+	firstOnly, err := base.WithMaxOffset(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := firstOnly.Bounds(1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := firstOnly.Bounds(2, 1); !errors.Is(err, ErrBounds) {
+		t.Fatal(err)
+	}
+
 	if _, err := base.WithMaxOffset(-1); !errors.Is(err, ErrBounds) {
 		t.Fatal(err)
 	}
@@ -185,5 +202,31 @@ func TestPagerOnlyUsesConfiguredOrder(t *testing.T) {
 	_, order := s.PageParts()
 	if order != "item_name ASC, id ASC" {
 		t.Fatal(order)
+	}
+}
+
+func TestMakePagerRejectsInvalidPolicy(t *testing.T) {
+	limits, err := MakeLimits(1, 8, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		limits Limits
+		config SortConfig
+		want   error
+	}{
+		{"zero limits", Limits{}, SortConfig{Tie: "id"}, ErrBounds},
+		{"blank tie", limits, SortConfig{Tie: " "}, ErrSort},
+		{"blank name", limits, SortConfig{Tie: "id", Fields: SortFields{" ": "name"}}, ErrSort},
+		{"blank expression", limits, SortConfig{Tie: "id", Fields: SortFields{"name": " "}}, ErrSort},
+		{"normalized duplicate", limits, SortConfig{Tie: "id", Fields: SortFields{"Name": "a", " name ": "b"}}, ErrSort},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := MakePager(tc.limits, tc.config); !errors.Is(err, tc.want) {
+				t.Fatalf("MakePager error = %v, want %v", err, tc.want)
+			}
+		})
 	}
 }

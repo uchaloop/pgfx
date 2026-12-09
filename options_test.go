@@ -162,6 +162,10 @@ func makeTestPoolConfig(t *testing.T, opts ...Option) *pgxpool.Config {
 	return poolCfg
 }
 
+// Scenario Outline: An explicit TLS option controls pool configuration
+// Given Config specifies verify-full and a missing root certificate file
+// When the pool configuration is built with <options>
+// Then <result>
 func TestTLSOverrideSkipsFileConfiguration(t *testing.T) {
 	for _, tc := range []struct {
 		name           string

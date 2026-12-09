@@ -13,7 +13,6 @@ import (
 // options holds the runtime dependencies of a connection - everything that is
 // not serializable configuration. They are supplied through Option.
 type options struct {
-	healthSQLStates     []string
 	isTLSOverride       bool
 	tlsConfig           *tls.Config
 	isTraceEnabled      bool
@@ -164,7 +163,7 @@ func WithBeforeClose(fn func(*pgx.Conn)) Option {
 // pings a connection before PrepareConn. Returning false skips that automatic
 // check, not an explicit DB.Ping or the Fx startup/health Ping.
 // The callback must honor ctx. Repeated options replace the hook; nil restores
-// pgxpool's default idle-duration policy. This does not change HealthConfig.
+// pgxpool's default idle-duration policy. Explicit health checks use Pool.Ping.
 func WithShouldPing(fn func(context.Context, pgxpool.ShouldPingParams) bool) Option {
 	return withPoolConfig(func(cfg *pgxpool.Config) { cfg.ShouldPing = fn })
 }

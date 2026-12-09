@@ -7,13 +7,19 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"strings"
+
 	"testing"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
+// Scenario Outline: Fallback occurs only when the database is unavailable
+// Given the original context is active and the fallback database can return 7
+// When the first read returns 99 and <error>
+// Then <result>
 func TestReadWithFallbackErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -35,8 +41,8 @@ func TestReadWithFallbackErrors(t *testing.T) {
 		{name: "deadline", err: context.DeadlineExceeded},
 		{name: "canceled", err: context.Canceled},
 		{name: "decoding EOF", err: pgx.ScanArgError{Err: io.EOF}},
-		{name: "mixed join", err: errors.Join(io.EOF, pgx.ErrNoRows)},
-		{name: "hook", err: &healthHookError{err: errors.New("hook failed")}},
+		{name: "breaker open", err: ErrBreakerOpen, isFallback: true},
+		{name: "hook", err: &connectHookError{err: errors.New("hook failed")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			replica, master := &DB{}, &DB{}
@@ -59,88 +65,88 @@ func TestReadWithFallbackErrors(t *testing.T) {
 				},
 			)
 			if tc.isFallback {
-				if calls != 2 || err != nil || value != 7 {
-					t.Fatalf(
-						"calls=%d value=%d error=%v",
-						calls,
-						value,
-						err,
-					)
-				}
+				require.NoError(t, err)
+				assert.Equal(t, 2, calls)
+				assert.Equal(t, 7, value)
 				return
 			}
-			if calls != 1 || value != 0 || !errors.Is(err, tc.err) {
-				t.Fatalf(
-					"calls=%d value=%d error=%v",
-					calls,
-					value,
-					err,
-				)
-			}
+			require.ErrorIs(t, err, tc.err)
+			assert.Equal(t, 1, calls)
+			assert.Zero(t, value)
 		})
 	}
 }
 
-func TestReadWithFallbackSuccessAndBothErrors(t *testing.T) {
-	replica, master := &DB{}, &DB{}
-	calls := 0
-	value, err := ReadWithFallback(
-		t.Context(),
-		[]*DB{replica, master},
-		func(context.Context, *DB) (int, error) { calls++; return 42, nil },
-	)
-	if err != nil || value != 42 || calls != 1 {
-		t.Fatalf(
-			"%d %d %v",
-			calls,
-			value,
-			err,
-		)
-	}
-	first, second := io.EOF, errors.New("master failed")
-	calls = 0
-	value, err = ReadWithFallback(
-		t.Context(),
-		[]*DB{replica, master},
-		func(context.Context, *DB) (int, error) {
-			calls++
-			if calls == 1 {
-				return 99, first
+// Scenario Outline: Every branch of a joined error must indicate unavailability for fallback to occur
+// Given the original context is active and the fallback database is available
+// When the first database returns a joined error containing <causes>
+// Then <decision>
+func TestReadWithFallbackJoinedErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		second     error
+		isFallback bool
+	}{
+		{"all unavailable", ErrBreakerOpen, true},
+		{"mixed", pgx.ErrNoRows, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cause := errors.Join(io.EOF, tc.second)
+			calls := 0
+			value, err := ReadWithFallback(t.Context(), []*DB{{}, {}}, func(context.Context, *DB) (int, error) {
+				calls++
+				if calls == 1 {
+					return 99, cause
+				}
+				return 7, nil
+			})
+
+			if tc.isFallback {
+				require.NoError(t, err)
+				assert.Equal(t, 2, calls)
+				assert.Equal(t, 7, value)
+				return
 			}
-			return 88, second
-		},
-	)
-	if calls != 2 || value != 0 || !errors.Is(err, first) || !errors.Is(err, second) {
-		t.Fatalf(
-			"%d %d %v",
-			calls,
-			value,
-			err,
-		)
+			require.Same(t, cause, err)
+			assert.Equal(t, 1, calls)
+			assert.Zero(t, value)
+		})
 	}
+
 }
 
+// Scenario Outline: Context cancellation stops further attempts
+// Given the caller supplies two databases
+// When the context is canceled <timing>
+// Then the function returns the zero value and an error matching context.Canceled
+// And the read callback runs <count> times
 func TestReadWithFallbackCancellation(t *testing.T) {
-	for _, isBefore := range []bool{true, false} {
-		ctx, cancel := context.WithCancel(t.Context())
-		calls := 0
-		if isBefore {
-			cancel()
-		}
-		_, err := ReadWithFallback(
-			ctx,
-			[]*DB{{}, {}},
-			func(context.Context, *DB) (int, error) { calls++; cancel(); return 0, io.EOF },
-		)
-		cancel()
-		want := 1
-		if isBefore {
-			want = 0
-		}
-		if calls != want || !errors.Is(err, context.Canceled) {
-			t.Fatalf("calls=%d err=%v", calls, err)
-		}
+	for _, tc := range []struct {
+		name      string
+		isBefore  bool
+		wantCalls int
+	}{
+		{"before read", true, 0}, {"during read", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
+			if tc.isBefore {
+				cancel()
+			}
+			calls := 0
+			value, err := ReadWithFallback(ctx, []*DB{{}, {}}, func(context.Context, *DB) (int, error) {
+				calls++
+				cancel()
+				return 99, io.EOF
+			})
+
+			require.ErrorIs(t, err, context.Canceled)
+			assert.Zero(t, value)
+			assert.Equal(t, tc.wantCalls, calls)
+		})
 	}
+
 }
 
 func TestReadWithFallbackConnectTimeout(t *testing.T) {
@@ -170,6 +176,10 @@ func TestReadWithFallbackConnectTimeout(t *testing.T) {
 	}
 }
 
+// Scenario Outline: An invalid database list or callback prevents reads
+// Given the caller supplies <input>
+// When the caller invokes ReadWithFallback
+// Then the function returns the zero value and an error without performing a read
 func TestReadWithFallbackRejectsInput(t *testing.T) {
 	read := func(context.Context, *DB) (int, error) { t.Fatal("callback called"); return 0, nil }
 	for _, tc := range []struct {
@@ -182,95 +192,114 @@ func TestReadWithFallbackRejectsInput(t *testing.T) {
 		{name: "nil read", dbs: []*DB{{}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := ReadWithFallback(t.Context(), tc.dbs, tc.read); err == nil {
-				t.Fatal("invalid arguments accepted")
-			}
+			value, err := ReadWithFallback(t.Context(), tc.dbs, tc.read)
+			require.Error(t, err)
+			assert.Zero(t, value)
 		})
 	}
 }
 
+// Scenario: The first successful read ends the search
+// Given three databases are listed in priority order and a request context is available
+// When the first database is unavailable and the second returns 7
+// Then the function returns 7 with no error
+// And the read callback runs on the first and second databases in that order with the original context
 func TestReadWithFallbackOrder(t *testing.T) {
-	dbs := []*DB{{}, {}, {}}
+	for _, tc := range []struct {
+		name string
+		want []int
+	}{
+		{"first succeeds", []int{0}},
+		{"second succeeds", []int{0, 1}},
+		{"third succeeds", []int{0, 1, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dbs := []*DB{{}, {}, {}}
+			ctx := t.Context()
+			var order []int
+			value, err := ReadWithFallback(ctx, dbs, func(attemptCtx context.Context, db *DB) (int, error) {
+				require.Same(t, ctx, attemptCtx)
+				for i, candidate := range dbs {
+					if db == candidate {
+						order = append(order, i)
+						break
+					}
+				}
+				if db != dbs[tc.want[len(tc.want)-1]] {
+					return 99, io.EOF
+				}
+				return 7, nil
+			})
 
-	var order []int
-
-	value, err := ReadWithFallback(t.Context(), dbs, func(_ context.Context, db *DB) (int, error) {
-		for i := range dbs {
-			if dbs[i] == db {
-				order = append(order, i)
-			}
-		}
-
-		if len(order) < 3 {
-			return 0, &pgconn.ConnectError{}
-		}
-
-		return 7, nil
-	})
-	if err != nil || value != 7 || fmt.Sprint(order) != "[0 1 2]" {
-		t.Fatalf("value=%d order=%v error=%v", value, order, err)
+			require.NoError(t, err)
+			assert.Equal(t, 7, value)
+			assert.Equal(t, tc.want, order)
+		})
 	}
+
 }
 
+// Scenario: A single attempt preserves the original query error
+// Given the caller supplies two databases
+// When the first database returns a nonzero result and a SQLSTATE 42P01 error
+// Then the function returns the zero value and the same error object
+// And the second database is never queried
 func TestReadWithFallbackStopsOnQueryError(t *testing.T) {
 	cause := &pgconn.PgError{Code: "42P01"}
 	calls := 0
 
-	_, err := ReadWithFallback(t.Context(), []*DB{{}, {}}, func(context.Context, *DB) (int, error) {
+	value, err := ReadWithFallback(t.Context(), []*DB{{}, {}}, func(context.Context, *DB) (int, error) {
 		calls++
 
-		return 0, cause
+		return 99, cause
 	})
 
-	var pgErr *pgconn.PgError
-	if calls != 1 || err != error(cause) || !errors.As(err, &pgErr) {
-		t.Fatalf("calls=%d error=%v", calls, err)
-	}
+	require.Same(t, cause, err)
+	assert.Zero(t, value)
+	assert.Equal(t, 1, calls)
 }
 
+// Scenario: After multiple attempts the error contains causes only for databases that were tried
+// Given the first and third of three databases are named db and the second is unnamed
+// When the first database returns EOF and the second returns a SQL query error
+// Then the result is zero and errors.Is matches both causes
+// And the causes are labeled "read db (1 of 3)" and "read database 2 of 3"
+// And the third database is never queried and its label is absent from the error
 func TestReadWithFallbackLabels(t *testing.T) {
 	named := func(name string) *DB { return &DB{state: &connState{name: name}} }
-
 	for _, tc := range []struct {
-		name string
-		dbs  []*DB
-		want []string
+		name   string
+		dbs    []*DB
+		labels []string
+		causes []error
 	}{
-		{
-			name: "duplicated and empty",
-			dbs:  []*DB{named("m"), named(""), named("m")},
-			want: []string{"read m (1 of 3)", "read database 2 of 3", "read m (3 of 3)"},
-		},
-		{name: "unique", dbs: []*DB{named("a"), named("b")}, want: []string{"read a", "read b"}},
+		{"stop on second", []*DB{named("db"), named(""), named("db")}, []string{"read db (1 of 3)", "read database 2 of 3"}, []error{io.EOF, &pgconn.PgError{Code: "42P01"}}},
+		{"duplicated and empty", []*DB{named("m"), named(""), named("m")}, []string{"read m (1 of 3)", "read database 2 of 3", "read m (3 of 3)"}, []error{io.EOF, ErrBreakerOpen, pgconn.ErrConnClosed}},
+		{"unique", []*DB{named("a"), named("b")}, []string{"read a", "read b"}, []error{io.EOF, ErrBreakerOpen}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			causes := make([]error, len(tc.dbs))
-
-			_, err := ReadWithFallback(t.Context(), tc.dbs, func(_ context.Context, db *DB) (int, error) {
-				for i := range tc.dbs {
-					if tc.dbs[i] == db {
-						causes[i] = &pgconn.ConnectError{}
-
-						return 0, causes[i]
-					}
-				}
-
-				return 0, nil
+			calls := 0
+			value, err := ReadWithFallback(t.Context(), tc.dbs, func(_ context.Context, db *DB) (int, error) {
+				require.Less(t, calls, len(tc.causes))
+				require.Same(t, tc.dbs[calls], db)
+				cause := tc.causes[calls]
+				calls++
+				return 99, cause
 			})
 
-			for _, label := range tc.want {
-				if !strings.Contains(err.Error(), label+":") {
-					t.Fatalf("error %q has no label %q", err, label)
-				}
+			require.Error(t, err)
+			assert.Zero(t, value)
+			assert.Equal(t, len(tc.causes), calls)
+			for i, cause := range tc.causes {
+				assert.ErrorIs(t, err, cause)
+				assert.Contains(t, err.Error(), tc.labels[i]+":")
 			}
-
-			for _, cause := range causes {
-				if !errors.Is(err, cause) {
-					t.Fatalf("error %v lost cause %v", err, cause)
-				}
+			if calls < len(tc.dbs) {
+				assert.NotContains(t, err.Error(), "read db (3 of 3)")
 			}
 		})
 	}
+
 }
 
 func TestIsUnavailable(t *testing.T) {
@@ -320,7 +349,7 @@ func TestReadUnavailableDeadlineWrappers(t *testing.T) {
 			isExpected: true,
 		},
 		{name: "callback deadline", err: fmt.Errorf("read: %w", context.DeadlineExceeded)},
-		{name: "hook deadline", err: &healthHookError{err: context.DeadlineExceeded}, isConnect: true},
+		{name: "hook deadline", err: &connectHookError{err: context.DeadlineExceeded}, isConnect: true},
 		{name: "mixed connect errors", err: errors.Join(context.DeadlineExceeded, &pgconn.PgError{Code: "42601"}), isConnect: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -342,8 +371,8 @@ func TestReadWithFallbackConnectionLimit(t *testing.T) {
 		return nil, cause
 	}
 	_, err = pgconn.ConnectConfig(t.Context(), cfg)
-	var connectErr *pgconn.ConnectError
-	if !errors.As(err, &connectErr) || !errors.Is(err, cause) {
+	connectErr, isConnectError := errors.AsType[*pgconn.ConnectError](err)
+	if !isConnectError || !errors.Is(err, cause) {
 		t.Fatalf("expected connection error wrapping the limit error: %v", err)
 	}
 

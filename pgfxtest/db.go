@@ -1,6 +1,5 @@
 // Package pgfxtest connects integration tests to an existing PostgreSQL server.
 // It does not create databases, isolate tests, run migrations or skip tests.
-// Import it as pgfxtest "github.com/uchaloop/pgfx/test".
 package pgfxtest
 
 import (

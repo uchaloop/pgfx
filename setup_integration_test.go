@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/uchaloop/pgfx"
-	pgfxtest "github.com/uchaloop/pgfx/test"
+	"github.com/uchaloop/pgfx/pgfxtest"
 )
 
 func makeIntegrationDB(t *testing.T, timeout time.Duration) (context.Context, *pgfx.DB, func()) {

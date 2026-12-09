@@ -37,10 +37,8 @@ go test -count=1 -race -timeout=5m ./...
 
 `gofmt -l` should print no files. Database examples in `example_test.go` are
 compiled but require an `orders` schema to execute; examples with `Output`
-comments run as part of `go test`. The standalone and Fx onboarding programs
-are runnable against an empty database using the test variables below. The
-README [Quick start](README.md#quick-start-with-fx) instead shows an application
-that uses POSTGRES_* settings and runs until interrupted.
+comments run as part of `go test`. The README [Quick start](README.md#quick-start-with-fx)
+shows how to run an Fx application with `POSTGRES_*` settings.
 
 ## PostgreSQL integration tests
 
@@ -64,8 +62,6 @@ Then run:
 
 ```sh
 go test -count=1 -race -timeout=5m -tags=integration ./...
-go run ./examples/quickstart
-go run ./examples/fx
 ```
 
 Remove the disposable container when finished with all database checks:
@@ -74,8 +70,7 @@ Remove the disposable container when finished with all database checks:
 docker rm -f -v pgfx-docs
 ```
 
-The examples print `1`; the Fx program also logs lifecycle events. Without the
-host variable, database tests skip. `TestPagePlans` additionally requires the
+Database tests skip when `PGFX_TEST_HOST` is unset. `TestPagePlans` additionally requires the
 opt-in lab below and is skipped by the ordinary integration command. Do not
 interpret a skipped test as a verified database scenario.
 
@@ -103,7 +98,7 @@ PGFX_SHARD_DOCKER_CONTAINER=pgfx-example-b \
 CI runs the example transaction, partial-success, Fx and Docker recovery tests
 against its PostgreSQL services and checks each required test's `pass` event.
 
-Tests using `pgfx/test` share the same connection variables and manage their own
+Tests using `pgfx/pgfxtest` share the same connection variables and manage their own
 fixtures. For use in your application, see [Testing](README.md#testing).
 The integration suite also executes the optional-row, buffer-reuse,
 transaction-value and page examples through `TestDocumentationExamples`.
@@ -113,7 +108,7 @@ plain `go test`.
 
 ## Additional checks
 
-Run these when changing pagination performance or health-monitor behavior.
+Run these when changing pagination performance or ping monitor behavior.
 
 ### Pagination-lab
 
@@ -173,11 +168,11 @@ representative measurements.
 
 Remove the disposable container using the cleanup command in PostgreSQL integration tests above.
 
-### Health monitor and breaker restart tests
+### Ping monitor and breaker restart tests
 
 Ordinary integration tests cover pool saturation, short failures, disabled
 monitoring, named connections and stop cancellation, and the breaker's recovery
-through an in-process TCP proxy. `TestHealthPostgresRestart` and
+through an in-process TCP proxy. `TestPingPostgresRestart` and
 `TestBreakerPostgresRestart` are separately opt-in because it stops and restarts a PostgreSQL server. Use only
 a dedicated disposable local cluster initialized with `initdb` and managed with
 `pg_ctl`, with its socket/port set in `postgresql.conf` so plain `pg_ctl start`
@@ -186,11 +181,10 @@ Then set `PGFX_HEALTH_PG_CTL` to the absolute path of `pg_ctl` and
 `PGFX_HEALTH_PG_DATA` to that disposable cluster's data directory:
 
 ```sh
-go test -count=1 -race -timeout=5m -tags=integration -run '^(TestHealthPostgresRestart|TestBreakerPostgresRestart)$' -v .
+go test -count=1 -race -timeout=5m -tags=integration -run '^(TestPingPostgresRestart|TestBreakerPostgresRestart)$' -v .
 ```
 
-The health test verifies recovery after a brief real server outage and a
-nonzero Fx shutdown signal after a prolonged outage. The breaker test stops the
+The ping test observes failure and recovery across a real server restart. The breaker test stops the
 server, fails operations until the breaker opens, starts the server, waits for
 it independently of the breaker and checks that a probe closes the breaker. It leaves the test server
 running so its owner can perform cleanup. Do not set these two variables for a

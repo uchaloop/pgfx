@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var _ pgx.Tx = (*Tx)(nil)
@@ -14,6 +16,10 @@ type fakeNativeTx struct {
 	pgx.Tx
 	rows          pgx.Rows
 	queryErr      error
+	queryCtx      context.Context
+	queryCalls    int
+	querySQL      string
+	queryArgs     []any
 	nested        pgx.Tx
 	beginErr      error
 	beginCalls    int
@@ -22,7 +28,9 @@ type fakeNativeTx struct {
 	isClosed      bool
 }
 
-func (tx *fakeNativeTx) Query(context.Context, string, ...any) (pgx.Rows, error) {
+func (tx *fakeNativeTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	tx.queryCalls++
+	tx.queryCtx, tx.querySQL, tx.queryArgs = ctx, sql, args
 	return tx.rows, tx.queryErr
 }
 
@@ -54,23 +62,33 @@ func (tx *fakeNativeTx) Rollback(context.Context) error {
 	return nil
 }
 
+// Scenario Outline: Fetching into an existing slice preserves its prefix
+// Given a slice starts with the value 1 and a query returns 2 and 3
+// When the application appends rows to the slice with capacity <capacity>
+// Then the result contains 1, 2, 3 and there is no error
+// And <buffer>
 func TestFetchIntoAppendsAndReuses(t *testing.T) {
-	data := makeWarehouseRows(2, 3)
-	tx := makeTx(&fakeNativeTx{rows: data})
-	dst := make([]warehouse, 1, 3)
-	dst[0].ID = 1
-	result, err := tx.FetchRowsInto(context.Background(), dst, "query")
-	if err != nil || len(result) != 3 || result[0].ID != 1 || result[2].ID != 3 || &result[0] != &dst[0] || !data.isClosed {
-		t.Fatalf(
-			"result=%v closed=%v err=%v",
-			result,
-			data.isClosed,
-			err,
-		)
+	for _, tc := range []struct {
+		name     string
+		capacity int
+	}{{"reuse", 3}, {"grow", 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := makeWarehouseRows(2, 3)
+			dst := make([]warehouse, 1, tc.capacity)
+			dst[0].ID = 1
+			got, err := makeTx(&fakeNativeTx{rows: rows}).FetchRowsInto(t.Context(), dst, "query")
+
+			require.NoError(t, err)
+			require.Equal(t, []warehouse{{ID: 1}, {ID: 2, CityEng: "Istanbul"}, {ID: 3, CityEng: "Istanbul"}}, got)
+			if tc.capacity == 3 {
+				assert.Same(t, &dst[0], &got[0])
+			}
+			assert.True(t, rows.isClosed)
+		})
 	}
 
 	values := makeFakeRows([]string{"id"}, []any{int64(7)}, []any{int64(8)})
-	tx = makeTx(&fakeNativeTx{rows: values})
+	tx := makeTx(&fakeNativeTx{rows: values})
 	buffer := make([]int64, 3)
 	got, err := tx.FetchValuesInto(context.Background(), buffer[:0], "query")
 	if err != nil || len(got) != 2 || got[0] != 7 || got[1] != 8 || &got[0] != &buffer[0] {
@@ -78,6 +96,11 @@ func TestFetchIntoAppendsAndReuses(t *testing.T) {
 	}
 }
 
+// Scenario Outline: A strict fetch requires exactly one row
+// Given a query successfully opens a result set containing <count> rows
+// When the application requests exactly one row
+// Then it receives <result>
+// And the result set is closed
 func TestTxFetchValueUsesNativeTransaction(t *testing.T) {
 	native := &fakeNativeTx{
 		rows: makeFakeRows([]string{"count"}, []any{int64(3)}),
@@ -93,90 +116,102 @@ func TestTxFetchValueUsesNativeTransaction(t *testing.T) {
 	}
 }
 
+// Scenario: A successful callback commits only the nested transaction
+// Given an outer transaction is open
+// When Transaction passes the child transaction to the callback and the callback returns nil
+// Then the child transaction commits successfully and the method returns nil
+// And the outer transaction remains open
 func TestTxTransactionCommitsNestedTransaction(t *testing.T) {
-	nested := &fakeNativeTx{}
-	root := makeTx(&fakeNativeTx{nested: nested})
+	child := &fakeNativeTx{}
+	outer := &fakeNativeTx{nested: child}
 	var received *Tx
+	err := makeTx(outer).Transaction(t.Context(), func(tx *Tx) error { received = tx; return nil })
 
-	err := root.Transaction(context.Background(), func(tx *Tx) error {
-		received = tx
-
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("Transaction: %v", err)
-	}
-
-	if received == nil || received.Tx != nested {
-		t.Fatal("callback did not receive the nested transaction wrapper")
-	}
-
-	if nested.commitCalls != 1 || nested.rollbackCalls != 0 {
-		t.Fatalf(
-			"commit/rollback calls = %d/%d, want 1/0",
-			nested.commitCalls,
-			nested.rollbackCalls,
-		)
-	}
+	require.NoError(t, err)
+	require.NotNil(t, received)
+	assert.Same(t, child, received.Tx)
+	assert.Equal(t, 1, child.commitCalls)
+	assert.Zero(t, child.rollbackCalls)
+	assert.False(t, outer.isClosed)
 }
 
+// Scenario: A callback error rolls back the child transaction
+// Given an outer transaction is open
+// When the Transaction callback returns error E
+// Then the child transaction is rolled back and the method returns E
+// And the outer transaction remains open
 func TestTxTransactionRollsBackNestedTransaction(t *testing.T) {
-	nested := &fakeNativeTx{}
-	root := makeTx(&fakeNativeTx{nested: nested})
-	errExpected := errors.New("callback failed")
+	child := &fakeNativeTx{}
+	outer := &fakeNativeTx{nested: child}
+	cause := errors.New("callback failed")
+	err := makeTx(outer).Transaction(t.Context(), func(*Tx) error { return cause })
 
-	err := root.Transaction(context.Background(), func(*Tx) error { return errExpected })
-	if !errors.Is(err, errExpected) {
-		t.Fatalf("Transaction error = %v, want %v", err, errExpected)
-	}
-
-	if nested.commitCalls != 0 || nested.rollbackCalls != 1 {
-		t.Fatalf(
-			"commit/rollback calls = %d/%d, want 0/1",
-			nested.commitCalls,
-			nested.rollbackCalls,
-		)
-	}
+	require.ErrorIs(t, err, cause)
+	assert.Equal(t, 1, child.rollbackCalls)
+	assert.Zero(t, child.commitCalls)
+	assert.False(t, outer.isClosed)
 }
 
+// Scenario Outline: A panic propagates after rollback
+// Given a nested transaction is open
+// When the callback passed to <method> panics with value P
+// Then the caller observes the original panic value P
+// And the child transaction has already been rolled back and the outer transaction remains open
 func TestTxTransactionRollsBackAndRepanics(t *testing.T) {
-	nested := &fakeNativeTx{}
-	root := makeTx(&fakeNativeTx{nested: nested})
-	const want = "panic value"
+	for _, method := range []string{"Transaction", "TransactionValue"} {
+		t.Run(method, func(t *testing.T) {
+			child := &fakeNativeTx{}
+			outer := &fakeNativeTx{nested: child}
+			tx := makeTx(outer)
+			const value = "panic value"
 
-	defer func() {
-		if got := recover(); got != want {
-			t.Fatalf("panic = %#v, want %#v", got, want)
-		}
-
-		if nested.commitCalls != 0 || nested.rollbackCalls != 1 {
-			t.Fatalf(
-				"commit/rollback calls = %d/%d, want 0/1",
-				nested.commitCalls,
-				nested.rollbackCalls,
-			)
-		}
-	}()
-
-	_ = root.Transaction(context.Background(), func(*Tx) error { panic(want) })
+			require.PanicsWithValue(t, value, func() {
+				if method == "Transaction" {
+					_ = tx.Transaction(t.Context(), func(*Tx) error { panic(value) })
+					return
+				}
+				_, _ = tx.TransactionValue(t.Context(), func(*Tx) (int, error) { panic(value) })
+			})
+			assert.Equal(t, 1, child.rollbackCalls)
+			assert.Zero(t, child.commitCalls)
+			assert.False(t, outer.isClosed)
+		})
+	}
 }
 
+// Scenario: BeginNested gives the caller control of the child transaction
+// Given the outer transaction can open a child transaction
+// When the application calls BeginNested
+// Then the child transaction is opened exactly once and the returned wrapper wraps that child
+// And neither transaction has been committed or rolled back
 func TestTxBeginNestedWrapsNativeTransaction(t *testing.T) {
-	nested := &fakeNativeTx{}
-	native := &fakeNativeTx{nested: nested}
+	child := &fakeNativeTx{}
+	outer := &fakeNativeTx{nested: child}
 
-	got, err := makeTx(native).BeginNested(context.Background())
-	if err != nil {
-		t.Fatalf("BeginNested: %v", err)
-	}
+	got, err := makeTx(outer).BeginNested(t.Context())
 
-	if got.Tx != nested {
-		t.Fatal("BeginNested wrapped a different transaction")
-	}
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Same(t, child, got.Tx)
+	assert.Equal(t, 1, outer.beginCalls)
+	assert.False(t, outer.isClosed)
+	assert.False(t, child.isClosed)
+}
 
-	if native.beginCalls != 1 {
-		t.Fatalf("Begin calls = %d, want 1", native.beginCalls)
-	}
+// Scenario: BeginNested returns no transaction on error
+// Given opening a nested transaction returns error E
+// When the application calls BeginNested
+// Then the method returns nil and the original error E
+// And the outer transaction has not ended
+func TestTxBeginNestedReturnsBeginError(t *testing.T) {
+	cause := errors.New("begin failed")
+	outer := &fakeNativeTx{beginErr: cause}
+
+	got, err := makeTx(outer).BeginNested(t.Context())
+
+	require.Same(t, cause, err)
+	assert.Nil(t, got)
+	assert.False(t, outer.isClosed)
 }
 
 type valueNativeTx struct {
@@ -200,6 +235,11 @@ func (tx *valueNativeTx) Rollback(ctx context.Context) error {
 	return tx.rollbackErr
 }
 
+// Scenario Outline: TransactionValue returns a value only after the savepoint is released successfully
+// Given the callback returns a pointer to 7 if invoked
+// When the nested operation finishes with <outcome>
+// Then the callback runs <calls> times and the application receives <result>
+// And the outer transaction remains open
 func TestTransactionValue(t *testing.T) {
 	errExpected := errors.New("operation failed")
 
@@ -224,46 +264,29 @@ func TestTransactionValue(t *testing.T) {
 	} {
 		t.Run(item.name, func(t *testing.T) {
 			nested := &valueNativeTx{commitErr: item.commitErr, rollbackErr: item.rollbackErr}
-			root := makeTx(&fakeNativeTx{nested: nested, beginErr: item.beginErr})
-			isCalled := false
+			outer := &fakeNativeTx{nested: nested, beginErr: item.beginErr}
+			calls := 0
+			value := 7
 
-			got, err := root.TransactionValue(context.Background(), func(tx *Tx) (*int, error) {
-				isCalled = true
-				if tx.Tx != nested {
-					t.Fatal("wrong transaction")
-				}
-
-				value := 7
+			got, err := makeTx(outer).TransactionValue(t.Context(), func(tx *Tx) (*int, error) {
+				calls++
+				require.Same(t, nested, tx.Tx)
 
 				return &value, item.callbackErr
 			})
-			if !errors.Is(err, item.wantErr) {
-				t.Fatalf("error: %v, want %v", err, item.wantErr)
+			require.ErrorIs(t, err, item.wantErr)
+			if item.wantErr != nil {
+				assert.Nil(t, got)
+			} else {
+				assert.Same(t, &value, got)
+				assert.Equal(t, 1, nested.commitCalls)
 			}
-
-			if item.wantErr != nil && got != nil {
-				t.Fatal("result escaped failed transaction")
+			if item.beginErr != nil {
+				assert.Zero(t, calls)
+			} else {
+				assert.Equal(t, 1, calls)
 			}
-
-			if item.wantErr == nil && (got == nil || *got != 7) {
-				t.Fatalf("result: %v", got)
-			}
-
-			if isCalled != (item.beginErr == nil) {
-				t.Fatal("unexpected callback execution")
-			}
+			assert.False(t, outer.isClosed)
 		})
 	}
-}
-
-func TestTransactionValuePanic(t *testing.T) {
-	nested := &fakeNativeTx{}
-	root := makeTx(&fakeNativeTx{nested: nested})
-	defer func() {
-		if recover() != "failure" || nested.rollbackCalls != 1 {
-			t.Fatal("panic or rollback lost")
-		}
-	}()
-
-	_, _ = root.TransactionValue(context.Background(), func(*Tx) (int, error) { panic("failure") })
 }

@@ -9,6 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/uchaloop/confmaker/v3"
 	"github.com/uchaloop/secret/v2"
 )
 
@@ -25,8 +29,8 @@ func TestConfigEveryFieldSupportsEnvironmentInput(t *testing.T) {
 			}
 
 			if field.Type.Kind() == reflect.Struct && field.Type != secretType {
-				if len(field.Tag.Get("envPrefix")) == 0 {
-					t.Errorf("%s has no envPrefix tag", fieldPath)
+				if !strings.HasPrefix(field.Tag.Get("env"), "prefix=") {
+					t.Errorf("%s has no env prefix", fieldPath)
 				}
 
 				walk(field.Type, fieldPath)
@@ -42,6 +46,10 @@ func TestConfigEveryFieldSupportsEnvironmentInput(t *testing.T) {
 	walk(reflect.TypeOf(Config{}), "")
 }
 
+// Scenario Outline: The address determines the connection host and port
+// Given the database is set and Host is <address>
+// When the application validates Config and builds the connection parameters if the address is valid
+// Then it receives <result>
 func TestResolveEndpoint(t *testing.T) {
 	const dp uint16 = 5432
 
@@ -82,6 +90,8 @@ func TestResolveEndpoint(t *testing.T) {
 			wantHost: "::1",
 			wantPort: 6543,
 		},
+		{name: "unclosed bracket", endpoint: "[::1", isErrorExpected: true},
+		{name: "port overflow", endpoint: "db:65536", isErrorExpected: true},
 		{name: "empty errors", endpoint: "", isErrorExpected: true},
 		{name: "bad port errors", endpoint: "db:x", isErrorExpected: true},
 		{name: "missing host errors", endpoint: ":5432", isErrorExpected: true},
@@ -89,8 +99,10 @@ func TestResolveEndpoint(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{Host: tt.endpoint, Database: "app", TLS: TLSConfig{Mode: "disable"}}
 			host, port, err := resolveEndpoint(tt.endpoint)
 			if tt.isErrorExpected {
+				require.Error(t, cfg.Validate())
 				if err == nil {
 					t.Fatalf("expected error, got host=%q port=%d", host, port)
 				}
@@ -101,6 +113,12 @@ func TestResolveEndpoint(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
+
+			require.NoError(t, cfg.Validate())
+			pool, err := cfg.poolConfig(makeOptions())
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantHost, pool.ConnConfig.Host)
+			assert.Equal(t, tt.wantPort, pool.ConnConfig.Port)
 
 			if host != tt.wantHost || port != tt.wantPort {
 				t.Fatalf(
@@ -117,7 +135,7 @@ func TestResolveEndpoint(t *testing.T) {
 
 func TestConfigValidate(t *testing.T) {
 	// User and Password are optional; Host and Database are checked here as well
-	// as by their notEmpty tags, so a Config built in Go is covered too.
+	// as by their nonempty tags, so a Config built in Go is covered too.
 	valid := Config{Host: "db:5432", Database: "app"}
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("valid config rejected: %v", err)
@@ -127,7 +145,6 @@ func TestConfigValidate(t *testing.T) {
 		"missing host":     {Database: "app"},
 		"missing database": {Host: "db"},
 		"bad host":         {Host: "db:x", Database: "app"},
-		"min exceeds max":  {Host: "db", Database: "app", Pool: PoolConfig{MaxConns: 2, MinConns: 3}},
 		"negative max":     {Host: "db", Database: "app", Pool: PoolConfig{MaxConns: -1}},
 		"negative connect": {Host: "db", Database: "app", Timeouts: TimeoutConfig{Connect: -1}},
 	}
@@ -144,47 +161,93 @@ func TestConfigValidate(t *testing.T) {
 // TestConfigValidateReportsEveryProblem keeps the accumulating style: a
 // deployment is fixed in a config map and rolled out, so one report per rollout
 // is the difference between one round trip and three.
+// Scenario: Validate reports multiple independent errors in one call
+// Given Host is db:x, Database is empty, MaxConns is -1, and Connect is -1s
+// When the application calls Config.Validate
+// Then the result reports all four problems in any order
 func TestConfigValidateReportsEveryProblem(t *testing.T) {
 	cfg := Config{
 		Host:     "db:x",
-		Database: "app",
 		Pool:     PoolConfig{MaxConns: -1},
 		Timeouts: TimeoutConfig{Connect: -1},
 	}
 
 	err := cfg.Validate()
 	if err == nil {
-		t.Fatal("expected the three problems to be reported")
+		t.Fatal("expected all problems to be reported")
 	}
 
-	for _, want := range []string{"invalid host", "pool.max_conns", "timeouts.connect"} {
+	for _, want := range []string{"invalid host", "database is required", "pool.max_conns", "timeouts.connect"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the report is missing %q:\n%v", want, err)
 		}
 	}
 }
 
-// TestConfigRequiresItsVariables pins what moved out of Validate: the env tags
-// are what make a deployment supply a host and a database.
-func TestConfigRequiresItsVariables(t *testing.T) {
-	tags := map[string]string{"Host": "HOST,notEmpty", "Database": "DATABASE,notEmpty"}
+// Scenario Outline: The manifest lists the effective environment key for every registered field
+// Given Config has the registration <registration>
+// When the application requests the manifest without loading environment variables
+// Then each of the 22 fields has a description and an effective key with the prefix <prefix>
+// And Password is marked secret and Host and Database are marked nonempty
+func TestConfigManifest(t *testing.T) {
+	keys := map[string]string{
+		"Host":                       "HOST",
+		"Database":                   "DATABASE",
+		"User":                       "USER",
+		"Password":                   "PASSWORD",
+		"AppName":                    "APP_NAME",
+		"TLS.Mode":                   "TLS_MODE",
+		"TLS.Cert":                   "TLS_CERT",
+		"TLS.Key":                    "TLS_KEY",
+		"TLS.RootCert":               "TLS_ROOT_CERT",
+		"TLS.ServerName":             "TLS_SERVER_NAME",
+		"Pool.MaxConns":              "POOL_MAX_CONNS",
+		"Pool.MinConns":              "POOL_MIN_CONNS",
+		"Pool.MinIdleConns":          "POOL_MIN_IDLE_CONNS",
+		"Pool.MaxConnLifetime":       "POOL_MAX_CONN_LIFETIME",
+		"Pool.MaxConnLifetimeJitter": "POOL_MAX_CONN_LIFETIME_JITTER",
+		"Pool.MaxConnIdleTime":       "POOL_MAX_CONN_IDLE_TIME",
+		"Pool.HealthPeriod":          "POOL_HEALTH_PERIOD",
+		"Timeouts.Connect":           "TIMEOUTS_CONNECT",
+		"Timeouts.Statement":         "TIMEOUTS_STATEMENT",
+		"Timeouts.LockWait":          "TIMEOUTS_LOCK_WAIT",
+		"Breaker.Failures":           "BREAKER_FAILURES",
+		"Breaker.OpenFor":            "BREAKER_OPEN_FOR",
+	}
+	for _, tc := range []struct {
+		label, name, prefix string
+		opts                []confmaker.DescribeOption
+	}{
+		{label: "unnamed", prefix: "POSTGRES_"},
+		{label: "named", name: "replica", prefix: "REPLICA_POSTGRES_"},
+		{label: "explicit base prefix", name: "postgres", prefix: "POSTGRES_", opts: []confmaker.DescribeOption{confmaker.WithPrefix("")}},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			m, err := confmaker.Manifest[Config](tc.name, tc.opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
 
-	configType := reflect.TypeFor[Config]()
+			if len(m.Configs) != 1 || m.Configs[0].InstanceName != tc.name {
+				t.Fatalf("unexpected registrations: %+v", m.Configs)
+			}
 
-	for field, want := range tags {
-		declared, isOK := configType.FieldByName(field)
-		if !isOK {
-			t.Fatalf("no field %s", field)
-		}
+			vars := m.Configs[0].Variables
+			if len(vars) != len(keys) {
+				t.Fatalf("got %d variables, want %d", len(vars), len(keys))
+			}
 
-		if got := declared.Tag.Get("env"); got != want {
-			t.Errorf(
-				"%s env tag = %q, want %q",
-				field,
-				got,
-				want,
-			)
-		}
+			for _, v := range vars {
+				suffix, ok := keys[v.FieldPath]
+				if !ok || v.Name != tc.prefix+suffix {
+					t.Errorf("field %s: got %s, want %s%s", v.FieldPath, v.Name, tc.prefix, suffix)
+				}
+
+				if len(v.Description) == 0 || v.Secret != (v.FieldPath == "Password") || v.NotEmpty != (v.FieldPath == "Host" || v.FieldPath == "Database") {
+					t.Errorf("unexpected metadata: %+v", v)
+				}
+			}
+		})
 	}
 }
 
@@ -243,6 +306,10 @@ func TestPoolConfigKeepsLibpqDefaultsWhenUserPasswordEmpty(t *testing.T) {
 	}
 }
 
+// Scenario Outline: Pool settings map to pgxpool parameters
+// Given the seven Pool fields have <values> in the same isolated environment
+// When the application builds the pool configuration
+// Then MaxConns, MinConns, MinIdleConns, connection lifetime, lifetime jitter, idle time, and the health check interval match <source>
 func TestPoolConfigAppliesEveryPoolLimit(t *testing.T) {
 	want := PoolConfig{
 		MaxConns:              20,
@@ -322,30 +389,15 @@ func TestPoolConfigZeroPoolLimitsKeepPgxDefaults(t *testing.T) {
 		t.Fatalf("poolConfig: %v", err)
 	}
 
-	if poolCfg.MaxConns <= 0 {
-		t.Fatalf("MaxConns = %d, want a positive pgxpool default", poolCfg.MaxConns)
-	}
-
-	if poolCfg.MaxConnLifetime <= 0 {
-		t.Fatalf(
-			"MaxConnLifetime = %v, want a positive pgxpool default",
-			poolCfg.MaxConnLifetime,
-		)
-	}
-
-	if poolCfg.MaxConnIdleTime <= 0 {
-		t.Fatalf(
-			"MaxConnIdleTime = %v, want a positive pgxpool default",
-			poolCfg.MaxConnIdleTime,
-		)
-	}
-
-	if poolCfg.HealthCheckPeriod <= 0 {
-		t.Fatalf(
-			"HealthCheckPeriod = %v, want a positive pgxpool default",
-			poolCfg.HealthCheckPeriod,
-		)
-	}
+	native, err := pgxpool.ParseConfig("host=db port=5432 dbname=app sslmode=disable")
+	require.NoError(t, err)
+	assert.Equal(t, native.MaxConns, poolCfg.MaxConns)
+	assert.Equal(t, native.MinConns, poolCfg.MinConns)
+	assert.Equal(t, native.MinIdleConns, poolCfg.MinIdleConns)
+	assert.Equal(t, native.MaxConnLifetime, poolCfg.MaxConnLifetime)
+	assert.Equal(t, native.MaxConnLifetimeJitter, poolCfg.MaxConnLifetimeJitter)
+	assert.Equal(t, native.MaxConnIdleTime, poolCfg.MaxConnIdleTime)
+	assert.Equal(t, native.HealthCheckPeriod, poolCfg.HealthCheckPeriod)
 }
 
 func TestConfigMasksPassword(t *testing.T) {
@@ -355,6 +407,11 @@ func TestConfigMasksPassword(t *testing.T) {
 	}
 }
 
+// Scenario Outline: Password selection uses the effective user and database and hides the password in formatted output
+// Given the passfile contains different passwords for different roles and databases
+// When the pool configuration is built under the following condition: <condition>
+// Then the connection uses <password>
+// And the selected password appears in neither ConnString() nor Config formatted with %+v
 func TestPassfileUsesEffectiveIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -429,6 +486,9 @@ func TestPassfileUsesEffectiveIdentity(t *testing.T) {
 				t.Error("user changed during parsing")
 			}
 
+			if strings.Contains(fmt.Sprintf("%+v", cfg), tc.want) {
+				t.Error("formatted Config disclosed password")
+			}
 			if strings.Contains(poolCfg.ConnConfig.ConnString(), tc.want) {
 				t.Error("password leaked into connection string")
 			}
@@ -436,18 +496,20 @@ func TestPassfileUsesEffectiveIdentity(t *testing.T) {
 	}
 }
 
-func TestConfigEnvPrefix(t *testing.T) {
-	if got := (Config{}).EnvPrefix(); got != "POSTGRES_" {
-		t.Fatalf("EnvPrefix() = %q, want POSTGRES_", got)
-	}
-}
-
+// Scenario: The pool receives the connection timeout and session parameters in the expected units
+// Given AppName=orders, Connect=1500ms, Statement=1900us, and LockWait=2s
+// When the application builds the pool configuration
+// Then ConnectTimeout is 1500ms and application_name is orders
+// And statement_timeout is the string "1" and lock_timeout is the string "2000"
 func TestPoolConfigTimeouts(t *testing.T) {
+	t.Setenv("PGOPTIONS", "")
+	t.Setenv("PGSERVICE", "")
 	cfg := Config{
 		Host:     "127.0.0.1:5432",
 		Database: "app",
 		TLS:      TLSConfig{Mode: "disable"},
-		Timeouts: TimeoutConfig{Statement: 1500 * time.Millisecond, LockWait: 2 * time.Second},
+		AppName:  "orders",
+		Timeouts: TimeoutConfig{Connect: 1500 * time.Millisecond, Statement: 1900 * time.Microsecond, LockWait: 2 * time.Second},
 	}
 
 	poolCfg, err := cfg.poolConfig(makeOptions())
@@ -455,14 +517,24 @@ func TestPoolConfigTimeouts(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	assert.Equal(t, 1500*time.Millisecond, poolCfg.ConnConfig.ConnectTimeout)
 	params := poolCfg.ConnConfig.RuntimeParams
-	if params["statement_timeout"] != "1500" || params["lock_timeout"] != "2000" {
+	assert.Equal(t, "orders", params["application_name"])
+	if params["statement_timeout"] != "1" || params["lock_timeout"] != "2000" {
 		t.Fatalf("runtime params = %v", params)
 	}
 
-	cfg.Timeouts = TimeoutConfig{}
+}
 
-	poolCfg, err = cfg.poolConfig(makeOptions())
+// Scenario: Zero server timeouts add no startup parameters
+// Given the native configuration specifies no server timeouts and Statement and LockWait are both zero
+// When the application builds the pool configuration
+// Then RuntimeParams contains neither statement_timeout nor lock_timeout
+func TestPoolConfigOmitsZeroTimeouts(t *testing.T) {
+	t.Setenv("PGOPTIONS", "")
+	t.Setenv("PGSERVICE", "")
+	cfg := makeValidConfig()
+	poolCfg, err := cfg.poolConfig(makeOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -475,9 +547,16 @@ func TestPoolConfigTimeouts(t *testing.T) {
 		t.Fatal("zero lock timeout was sent")
 	}
 
-	cfg.Timeouts = TimeoutConfig{Statement: time.Second}
+}
 
-	poolCfg, err = cfg.poolConfig(makeOptions(WithRuntimeParam("statement_timeout", "9")))
+// Scenario: An explicit runtime option overrides a parameter from Config
+// Given Config sets Statement=1s and the application supplies WithRuntimeParam("statement_timeout", "9")
+// When the application builds the pool configuration
+// Then the effective value of statement_timeout is "9"
+func TestRuntimeParamOverridesStatementTimeout(t *testing.T) {
+	cfg := makeValidConfig()
+	cfg.Timeouts = TimeoutConfig{Statement: time.Second}
+	poolCfg, err := cfg.poolConfig(makeOptions(WithRuntimeParam("statement_timeout", "9")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -487,7 +566,14 @@ func TestPoolConfigTimeouts(t *testing.T) {
 	}
 }
 
+// Scenario Outline: Validation checks configuration limits
+// Given Host=db, Database=app, User and Password are empty, and the remaining fields have their zero values
+// When the application calls Validate with <condition>
+// Then the result is <result>
 func TestValidateTimeouts(t *testing.T) {
+	cfg := makeValidConfig()
+	cfg.Timeouts = TimeoutConfig{Statement: time.Millisecond, LockWait: time.Millisecond}
+	require.NoError(t, cfg.Validate())
 	for _, tc := range []struct {
 		name     string
 		timeouts TimeoutConfig
@@ -503,6 +589,190 @@ func TestValidateTimeouts(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("Validate = %v, want %q", err, tc.want)
 			}
+		})
+	}
+}
+
+// Scenario Outline: Valid nonzero settings retain their values in the pgxpool configuration
+// Given Host=db, Database=app, and Config.Pool contains <settings>
+// When the application validates Config and builds the pool configuration
+// Then both validation and configuration succeed
+// And each explicitly set pgxpool field has the specified value
+// And fields set to zero in Config.Pool retain the native defaults for the same environment
+func TestConfigNativePoolValues(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pool PoolConfig
+	}{
+		{"equal limits", PoolConfig{MinConns: 3, MaxConns: 3}},
+		{"minimum above maximum", PoolConfig{MinConns: 3, MaxConns: 2}},
+		{"negative minimum", PoolConfig{MinConns: -1}},
+		{"negative idle minimum", PoolConfig{MinIdleConns: -1}},
+		{"negative durations", PoolConfig{MaxConnLifetime: -time.Second, MaxConnLifetimeJitter: -2 * time.Second, MaxConnIdleTime: -3 * time.Second}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := makeValidConfig()
+			cfg.Pool = tc.pool
+			require.NoError(t, cfg.Validate())
+			got, err := cfg.poolConfig(makeOptions())
+			require.NoError(t, err)
+			assert.Equal(t, tc.pool.MinConns, got.MinConns)
+			assert.Equal(t, tc.pool.MinIdleConns, got.MinIdleConns)
+			if tc.pool.MaxConns != 0 {
+				assert.Equal(t, tc.pool.MaxConns, got.MaxConns)
+			}
+			if tc.pool.MaxConnLifetime != 0 {
+				assert.Equal(t, tc.pool.MaxConnLifetime, got.MaxConnLifetime)
+				assert.Equal(t, tc.pool.MaxConnLifetimeJitter, got.MaxConnLifetimeJitter)
+				assert.Equal(t, tc.pool.MaxConnIdleTime, got.MaxConnIdleTime)
+			}
+		})
+	}
+}
+
+// Scenario Outline: Unsafe or invalid settings produce an error before the pool starts
+// Given Host=db, Database=app, and Config.Pool contains <settings>
+// When the application passes Config to MakeDB
+// Then MakeDB returns a nil DB and a configuration error
+func TestMakeDBRejectsUnsafePool(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pool PoolConfig
+	}{
+		{"negative maximum", PoolConfig{MaxConns: -1}},
+		{"negative health period", PoolConfig{HealthPeriod: -time.Nanosecond}},
+		{"both minimums negative", PoolConfig{MinConns: -1, MinIdleConns: -1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := makeValidConfig()
+			cfg.Pool = tc.pool
+			require.Error(t, cfg.Validate())
+			db, err := MakeDB(t.Context(), cfg)
+			require.Error(t, err)
+			assert.Nil(t, db)
+		})
+	}
+}
+
+// Scenario: Load top-level and nested settings from the environment
+// Given the environment contains POSTGRES_HOST=db:6543, POSTGRES_DATABASE=app, POSTGRES_USER=reader, and POSTGRES_APP_NAME=orders
+// And a test POSTGRES_PASSWORD is set and POSTGRES_TLS_MODE=require
+// And POSTGRES_POOL_MAX_CONNS=12, POSTGRES_TIMEOUTS_CONNECT=1500ms, POSTGRES_BREAKER_FAILURES=2, and POSTGRES_BREAKER_OPEN_FOR=5s
+// When confmaker loads the unnamed Config
+// Then Host, Database, User, and AppName match the supplied strings and Password contains the supplied secret
+// And TLS.Mode is require, Pool.MaxConns is 12, and Timeouts.Connect is 1500ms
+// And Breaker.Failures is 2 and Breaker.OpenFor is 5s
+func TestConfigLoadEnv(t *testing.T) {
+	cfg, err := confmaker.Load[Config]("", confmaker.WithEnv(map[string]string{
+		"POSTGRES_HOST": "db:6543", "POSTGRES_DATABASE": "app", "POSTGRES_USER": "reader", "POSTGRES_APP_NAME": "orders",
+		"POSTGRES_PASSWORD": "test-password", "POSTGRES_TLS_MODE": "require", "POSTGRES_POOL_MAX_CONNS": "12",
+		"POSTGRES_TIMEOUTS_CONNECT": "1500ms", "POSTGRES_BREAKER_FAILURES": "2", "POSTGRES_BREAKER_OPEN_FOR": "5s",
+	}))
+	require.NoError(t, err)
+	assert.Equal(t, "db:6543", cfg.Host)
+	assert.Equal(t, "app", cfg.Database)
+	assert.Equal(t, "reader", cfg.User)
+	assert.Equal(t, "orders", cfg.AppName)
+	assert.True(t, cfg.Password.Reveal() == "test-password")
+	assert.Equal(t, "require", cfg.TLS.Mode)
+	assert.Equal(t, int32(12), cfg.Pool.MaxConns)
+	assert.Equal(t, 1500*time.Millisecond, cfg.Timeouts.Connect)
+	assert.Equal(t, BreakerConfig{Failures: 2, OpenFor: 5 * time.Second}, cfg.Breaker)
+}
+
+// Scenario Outline: Loading uses the keys for the selected registration
+// Given POSTGRES_HOST=base and REPLICA_POSTGRES_HOST=replica
+// And the corresponding DATABASE keys are set for both prefixes
+// When confmaker loads <registration>
+// Then Config.Host is <host>
+func TestConfigNamedEnv(t *testing.T) {
+	env := confmaker.WithEnv(map[string]string{"POSTGRES_HOST": "base", "REPLICA_POSTGRES_HOST": "replica", "POSTGRES_DATABASE": "app", "REPLICA_POSTGRES_DATABASE": "app"})
+	for _, tc := range []struct {
+		name string
+		opts []confmaker.LoadOption
+		host string
+	}{
+		{"named", []confmaker.LoadOption{env}, "replica"},
+		{"prefix disabled", []confmaker.LoadOption{env, confmaker.WithPrefix("")}, "base"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := confmaker.Load[Config]("replica", tc.opts...)
+			require.NoError(t, err)
+			assert.Equal(t, tc.host, cfg.Host)
+		})
+	}
+}
+
+// Scenario Outline: The loader rejects invalid input
+// Given the environment contains valid Host and Database values
+// When the loader reads the environment with <change>
+// Then loading fails
+func TestConfigInvalidEnv(t *testing.T) {
+	for _, tc := range []struct {
+		key, value string
+		missing    bool
+	}{
+		{"POSTGRES_HOST", "", false}, {"POSTGRES_DATABASE", "", true},
+		{"POSTGRES_POOL_MAX_CONNS", "many", false}, {"POSTGRES_TIMEOUTS_CONNECT", "soon", false},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			env := map[string]string{"POSTGRES_HOST": "db", "POSTGRES_DATABASE": "app"}
+			if tc.missing {
+				delete(env, tc.key)
+			} else {
+				env[tc.key] = tc.value
+			}
+			_, err := confmaker.Load[Config]("", confmaker.WithEnv(env))
+			require.Error(t, err)
+		})
+	}
+}
+
+// Scenario Outline: The primary TLS configuration uses the specified server name
+// Given TLS.ServerName=db.internal, the mode is <mode>, and WithTLS is absent
+// When the application builds the pool configuration in an environment with no external TLS settings
+// Then <result>
+func TestConfigTLSServerName(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, key := range []string{"PGSERVICE", "PGSSLROOTCERT", "PGSSLCERT", "PGSSLKEY", "PGSSLNEGOTIATION"} {
+		t.Setenv(key, "")
+	}
+	for _, mode := range []string{"require", "disable"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := makeValidConfig()
+			cfg.TLS = TLSConfig{Mode: mode, ServerName: "db.internal"}
+			pool, err := cfg.poolConfig(makeOptions())
+			require.NoError(t, err)
+			if mode == "disable" {
+				assert.Nil(t, pool.ConnConfig.TLSConfig)
+				return
+			}
+			require.NotNil(t, pool.ConnConfig.TLSConfig)
+			assert.Equal(t, "db.internal", pool.ConnConfig.TLSConfig.ServerName)
+		})
+	}
+}
+
+func TestServiceDefaultsCannotCreateUnsafePool(t *testing.T) {
+	for _, tc := range []struct {
+		name, settings string
+		pool           PoolConfig
+	}{
+		{"zero ticker", "pool_health_check_period=0s", PoolConfig{}},
+		{"negative minimums after merge", "pool_min_idle_conns=-1", PoolConfig{MinConns: -1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "pg_service.conf")
+			require.NoError(t, os.WriteFile(path, []byte("[app]\n"+tc.settings+"\n"), 0600))
+			t.Setenv("PGSERVICEFILE", path)
+			t.Setenv("PGSERVICE", "app")
+			cfg := makeValidConfig()
+			cfg.Pool = tc.pool
+
+			require.NoError(t, cfg.Validate())
+			pool, err := cfg.poolConfig(makeOptions())
+			require.ErrorContains(t, err, "effective pool.")
+			assert.Nil(t, pool)
 		})
 	}
 }

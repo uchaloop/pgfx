@@ -2,12 +2,19 @@ package pgfx
 
 import (
 	"context"
-	"errors"
+
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
+// Scenario Outline: An optional fetch distinguishes a missing row from an error
+// Given a query yields <outcome>
+// When the application calls Tx.FetchOptionalRow
+// Then it receives <result>
+// And if the result set was successfully opened, it is closed
 func TestFetchOptionalRow(t *testing.T) {
 	type row struct {
 		ID int64 `db:"id"`
@@ -42,25 +49,15 @@ func TestFetchOptionalRow(t *testing.T) {
 			tx := makeTx(&fakeNativeTx{rows: rows, queryErr: item.queryErr})
 
 			got, isFound, err := tx.FetchOptionalRow[row](context.Background(), "select")
-			if !errors.Is(err, item.wantErr) || isFound != item.isFound {
-				t.Fatalf(
-					"result: %+v, %v, %v",
-					got,
-					isFound,
-					err,
-				)
+			require.ErrorIs(t, err, item.wantErr)
+			assert.Equal(t, item.isFound, isFound)
+			if item.isFound {
+				assert.Equal(t, row{ID: 7}, got)
+			} else {
+				assert.Zero(t, got)
 			}
-
-			if isFound && got.ID != 7 {
-				t.Fatalf("row: %+v", got)
-			}
-
-			if !isFound && got != (row{}) {
-				t.Fatalf("nonzero absent result: %+v", got)
-			}
-
-			if item.queryErr == nil && !rows.isClosed {
-				t.Fatal("rows not closed")
+			if item.queryErr == nil {
+				assert.True(t, rows.isClosed)
 			}
 		})
 	}
@@ -79,6 +76,11 @@ func (r *optionalTerminalRows) Err() error {
 	return nil
 }
 
+// Scenario Outline: An optional fetch distinguishes a missing row from an error
+// Given a query yields <outcome>
+// When the application calls Tx.FetchOptionalRow
+// Then it receives <result>
+// And if the result set was successfully opened, it is closed
 func TestFetchOptionalRowTerminalError(t *testing.T) {
 	type row struct {
 		ID int64 `db:"id"`
@@ -91,16 +93,8 @@ func TestFetchOptionalRowTerminalError(t *testing.T) {
 	tx := makeTx(&fakeNativeTx{rows: rows})
 
 	got, isFound, err := tx.FetchOptionalRow[row](context.Background(), "select")
-	if got != (row{}) || isFound || !errors.Is(err, context.Canceled) {
-		t.Fatalf(
-			"terminal error: %+v, %v, %v",
-			got,
-			isFound,
-			err,
-		)
-	}
-
-	if !rows.isClosed {
-		t.Fatal("rows not closed")
-	}
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Zero(t, got)
+	assert.False(t, isFound)
+	assert.True(t, rows.isClosed)
 }

@@ -1,0 +1,72 @@
+Feature: Controlling access to a connection with Breaker
+
+  # TestNilBreakerGrants, TestBreakerConfigValidate
+  Scenario: A disabled breaker allows operations after any number of failures
+    Given the failure threshold for the connection is Failures=0
+    When several consecutive operations fail with connection errors
+    Then the breaker grants the next operation a permit
+
+  # TestAttemptOpensAfterFailures
+  Scenario: A successful response resets the consecutive failure count
+    Given the threshold is two and one operation has already failed with a connection error
+    When the next operation succeeds and the following operation fails with a connection error
+    Then the breaker grants another operation a permit
+    When that operation also fails with a connection error
+    Then the next Attempt returns ErrBreakerOpen
+
+  # TestAttemptOutcome, TestClassifyScanArgBoundary, TestClassifyCancelInsideDecodeBoundary
+  Scenario Outline: An operation's outcome determines whether the breaker grants the next permit
+    Given the threshold is two and one connection failure has already occurred
+    When an operation with a permit finishes with <outcome>
+    Then the breaker responds as follows: <result>
+
+    Examples:
+      | outcome                                               | result                                                                         |
+      | SQLSTATE 57014 or an expired operation deadline       | it immediately returns ErrBreakerOpen                                          |
+      | SQLSTATE 23505                                        | it grants a permit and allows one more failure before the threshold is reached |
+      | an application error or a decoding error wrapping EOF | it grants a permit, but the next connection failure reaches the threshold      |
+      | context cancellation joined with a broken connection  | it grants a permit, but the next connection failure reaches the threshold      |
+      | SQLSTATE 42P01 joined with a broken connection        | it immediately returns ErrBreakerOpen                                          |
+
+  # TestAttemptHalfOpenSingleProbe
+  Scenario: Only one concurrent request gets a probe when OpenFor expires
+    Given the breaker is open for one second
+    When one nanosecond remains before the interval expires
+    Then Attempt returns ErrBreakerOpen
+    When several independent operations request permits simultaneously at exactly one second
+    Then one operation gets a permit and the others get ErrBreakerOpen
+
+  # TestAttemptHalfOpenSingleProbe, TestAttemptNeutralKeepsState
+  Scenario Outline: The current probe's outcome determines which permits the breaker grants next
+    Given the breaker has granted one probe after OpenFor expired
+    When the owner completes the probe with <outcome>
+    Then <admission>
+
+    Examples:
+      | outcome                   | admission                                                            |
+      | success                   | two independent operations can get permits immediately               |
+      | a connection failure      | operations get ErrBreakerOpen until another OpenFor interval expires |
+      | an application error      | one new probe is immediately available                               |
+      | Release without a verdict | one new probe is immediately available                               |
+
+  # TestAttemptLateDoneIgnored, TestAttemptNestedStaleProbe
+  Scenario: An expired probe cannot close the breaker after a replacement is issued
+    Given a probe was held for the entire OpenFor interval and a new probe has replaced it
+    When the previous owner reports success
+    Then an independent operation still gets ErrBreakerOpen
+    When the new owner reports success
+    Then an independent operation gets a permit
+
+  # TestAttemptDoneTwice, TestAttemptReleaseOnce
+  Scenario: Only the first completion counts for each permit
+    Given the threshold is two and an operation has a permit
+    When a connection failure is reported twice for the same permit
+    Then the next operation gets a permit
+    And its own connection failure reaches the threshold
+
+  # TestAttemptCtxAfterDone, TestAttemptNested, TestStateTracerSkipsAttemptEvents
+  Scenario: The outer operation accounts for a nested operation on the same connection
+    Given the threshold is one and the outer operation has a permit
+    When a nested operation using its context fails and the outer operation succeeds
+    Then a new operation using the old context gets its own permit
+    And a failure in this new operation opens the breaker

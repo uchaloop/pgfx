@@ -11,7 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/uchaloop/pgfx"
-	pgfxtest "github.com/uchaloop/pgfx/test"
+	"github.com/uchaloop/pgfx/pgfxtest"
 )
 
 func TestReadFallbackUnavailableReplica(t *testing.T) {

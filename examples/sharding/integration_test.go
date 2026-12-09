@@ -14,8 +14,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/uchaloop/pgfx"
+	"github.com/uchaloop/pgfx/pgfxtest"
 	"github.com/uchaloop/pgfx/shard"
-	pgfxtest "github.com/uchaloop/pgfx/test"
 	"go.uber.org/fx"
 )
 

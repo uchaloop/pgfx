@@ -5,7 +5,25 @@ All notable changes to this module are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.16.0] - 2026-12-09
+
+### Changed
+
+- **Breaking:** Moved the test helper package from `github.com/uchaloop/pgfx/test` to `github.com/uchaloop/pgfx/pgfxtest`.
+
+- Nonzero pool settings now reach pgxpool, including signed lifetimes and individual connection minima. Zero retains the native default. Configurations with a negative maximum size, an invalid health-check interval or two negative minima are rejected before pool startup.
+
+- Updated `shard.LayoutConfig` for confmaker v3. The four `SHARDS_*` keys are
+  preserved. Set `SHARDS_NODES` and `SHARDS_RANGES` to JSON arrays of strings.
+  Removed `LayoutConfig.EnvPrefix`.
+
+- Updated `Config` tags for confmaker v3. Unnamed registrations read `POSTGRES_*`.
+  Named registrations prepend the instance prefix. To keep `POSTGRES_*` for
+  a registration named `postgres`, use `WithPrefix("")`. Removed `Config.EnvPrefix`.
+
+- **Breaking:** Replaced automatic health shutdown and the health ENV block with
+  `PingModuleFor` and an observable `*Ping`. Every failed pool ping counts
+  towards the failure streak; a successful ping clears it. The application owns shutdown policy.
 
 ## [0.15.1] - 2026-11-20
 
@@ -367,7 +385,7 @@ This release contains breaking API changes.
   stack - its only config-surface dependency is the zero-dep
   `github.com/uchaloop/secret` module for the masked password.
 
-[Unreleased]: https://github.com/uchaloop/pgfx/compare/v0.15.1...HEAD
+[0.16.0]: https://github.com/uchaloop/pgfx/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/uchaloop/pgfx/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/uchaloop/pgfx/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/uchaloop/pgfx/compare/v0.13.0...v0.14.0

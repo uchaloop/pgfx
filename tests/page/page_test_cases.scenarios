@@ -1,0 +1,59 @@
+Feature: Page bounds and stable sorting in the page package
+
+  # TestMakeBounds, TestMakeBoundsRejectsInput, TestPagerOffsetOverflow
+  Scenario: Page numbers start at one
+    Given a request for page 3 with a page size of 5
+    When MakeBounds is called
+    Then Limit is 5 and Offset is 10
+    And errors.Is matches ErrBounds if the page number or size is nonpositive or the offset overflows
+
+  # TestPagerPolicy, TestInvalidLimits
+  Scenario Outline: The policy normalizes the page size before calculating the offset
+    Given Limits with a minimum of 2, a maximum of 8 and a default size of 4
+    When Bounds(<number>, <size>) is called
+    Then Limit is <limit> and Offset is <offset>
+
+    Examples:
+      | number | size | limit | offset |
+      | 0      | 0    | 4     | 0      |
+      | 3      | 1    | 2     | 4      |
+      | 3      | 9    | 8     | 16     |
+
+  # TestMaxOffset
+  Scenario: The maximum offset is inclusive
+    Given the original Limits have no maximum offset
+    When WithMaxOffset(4) creates a copy
+    Then the copy accepts Offset 4 and returns ErrBounds for Offset 5
+    And the original Limits accept Offset 5
+    And a copy created with WithMaxOffset(0) accepts only Offset 0
+
+  # TestMakePagerRejectsInvalidPolicy, TestInvalidLimits
+  Scenario Outline: An invalid policy is rejected before the request is processed
+    Given all other settings are valid
+    When <call>
+    Then errors.Is matches <error>
+
+    Examples:
+      | call                                                   | error     |
+      | Bounds is called on zero-value Limits                  | ErrBounds |
+      | MakePager is called with zero-value Limits             | ErrBounds |
+      | MakePager is called with a whitespace-only Tie         | ErrSort   |
+      | MakePager is called with a whitespace-only field name  | ErrSort   |
+      | MakePager is called with a whitespace-only expression  | ErrSort   |
+      | MakePager is called with the names "Name" and " name " | ErrSort   |
+
+  # TestPagerOnlyUsesConfiguredOrder, TestPagerCopiesSortFields, TestIndependentPagers
+  Scenario: Resolve selects the first known field from the configuration snapshot
+    Given name maps to u.name, the tie-breaker is u.id and the original map was modified after MakePager
+    When the caller supplies unknown, " NAME : DeSc " and another known field
+    Then the sort order is u.name DESC followed by u.id DESC
+    And an unrecognized direction for a known field defaults to ASC
+    And a list with no known fields yields only u.id ASC
+
+  # TestOrderBy, TestOrderByRejectsKeys, TestOrderByRequiresTie
+  Scenario: OrderBy preserves the order of multiple explicit keys
+    Given two allowed keys and a unique tie-breaker column
+    When OrderBy builds the sort order using both keys
+    Then the expressions follow the requested order and a missing tie-breaker is appended in the direction of the last key
+    And a tie-breaker already in the list appears only once
+    And an unknown or duplicate key returns ErrSort and an empty tie-breaker returns an error

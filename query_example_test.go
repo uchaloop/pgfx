@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/uchaloop/pgfx"
 	"github.com/uchaloop/pgfx/page"
-	pgfxtest "github.com/uchaloop/pgfx/test"
+	"github.com/uchaloop/pgfx/pgfxtest"
 )
 
 // Database examples use PGFX_TEST_* and are exercised by TestDocumentationExamples.
