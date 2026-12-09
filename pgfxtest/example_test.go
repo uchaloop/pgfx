@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	pgfxtest "github.com/uchaloop/pgfx/test"
+	"github.com/uchaloop/pgfx/pgfxtest"
 )
 
 func ExampleMakeDB() {

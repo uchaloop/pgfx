@@ -26,7 +26,7 @@ type DB struct {
 // fails); call Ping otherwise. A pool with MinConns may still dial in the
 // background. The caller owns the returned DB and must
 // call Close; MakeModule manages verification and cleanup through the Fx lifecycle.
-// Health is validated but no health monitor is started by MakeDB.
+// MakeDB does not start a ping monitor.
 func MakeDB(ctx context.Context, cfg Config, opts ...Option) (*DB, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -41,12 +41,21 @@ func MakeDB(ctx context.Context, cfg Config, opts ...Option) (*DB, error) {
 		return nil, err
 	}
 
-	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	pool, err := openPool(ctx, poolCfg, resolvedOpts.isStartupPing)
 	if err != nil {
 		return nil, err
 	}
 
-	if resolvedOpts.isStartupPing {
+	return &DB{Pool: pool, state: state}, nil
+}
+
+func openPool(ctx context.Context, cfg *pgxpool.Config, isStartupPing bool) (*pgxpool.Pool, error) {
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	if isStartupPing {
 		if err := pool.Ping(ctx); err != nil {
 			pool.Close()
 
@@ -54,7 +63,7 @@ func MakeDB(ctx context.Context, cfg Config, opts ...Option) (*DB, error) {
 		}
 	}
 
-	return &DB{Pool: pool, state: state}, nil
+	return pool, nil
 }
 
 // FetchRows runs the query and decodes every row into a struct T. Columns map to
@@ -181,21 +190,19 @@ func (d *DB) FetchOptionalRow[T any](ctx context.Context, sql string, args ...an
 	)
 }
 
-// FetchPage runs one page query and returns its rows with the number of rows
-// the query matches across all pages. Rows map to T as in FetchRows.
+// FetchPage returns a page of rows and the total number of matches.
+// Rows map to T as in [DB.FetchRows]. Pass page.Bounds for a query with its
+// own ORDER BY or page.Selection for one with an ORDER BY @order marker.
+// Both forms require @limit and @offset. Supply filter values in args;
+// FetchPage supplies the pagination parameters.
 //
-// Pass page.Bounds for a query with its own ORDER BY. For a page.Selection,
-// use ORDER BY @order and supply only filter values in args.
-//
-// The query must reference @limit and @offset and end with a bigint column
-// named total, usually count(*) OVER () AS total. FetchPage binds the page size to @limit
-// and the offset to @offset; args must not set them. When the page lies past the end of a
-// non-empty result, FetchPage runs the query once more with offset 0 to read
-// the total. List is non-nil on success.
-//
-// The window total is evaluated before DISTINCT, so the query must not use
-// SELECT DISTINCT; use GROUP BY instead. Invalid bounds return page.ErrBounds
-// before the query runs. A nil spec or a typed nil pointer also returns page.ErrBounds.
+// The final column must be a bigint named total, usually count(*) OVER ().
+// For distinct items, deduplicate before computing the window count.
+// An empty page has a non-nil list. When a positive offset yields no rows,
+// FetchPage repeats the query with limit 1 and offset 0 to read the total.
+// Use [Tx.FetchPage] in a repeatable-read transaction if the two queries
+// must see the same snapshot. Nil specs (including typed nil pointers) and
+// invalid bounds return page.ErrBounds before querying.
 func (d *DB) FetchPage[T any](ctx context.Context, sql string, args pgx.NamedArgs, spec page.Spec) (page.Result[T], error) {
 	return collectPage[T](
 		ctx,

@@ -31,8 +31,9 @@ func IsUnavailable(err error) bool {
 //
 // read must perform repeatable reads without writes or external side effects.
 // Results must be fully consumed before returning; do not return Rows or Tx.
-// Wrap an entire paginated read to retry it on the same database. No
-// transaction is transferred between databases. Borrowed DBs are not closed.
+// Keep the whole paginated read inside the callback so each attempt uses one
+// database. A fallback reruns the callback on another database, which can
+// see a different snapshot. The caller retains ownership of the DBs.
 //
 // Any failure returns zero T. When more than one attempt was made and the last
 // one failed, the error joins every attempt's cause, each labelled "read

@@ -1,0 +1,78 @@
+Feature: Pool availability monitoring and the PingModuleFor lifecycle
+
+  # TestMonitorIntervalStartsAfterCompletion
+  Scenario: The first result arrives when the first check finishes
+    Given the monitor starts with interval I and a subscriber is waiting for a result
+    When less than I has elapsed since startup
+    Then the first check has not started and the subscriber has not been called
+    When the interval elapses and the first check starts but is held open
+    Then the subscriber receives no callback while the check is in progress
+    When the check succeeds
+    Then checkedAt is the completion time and unavailableSince is zero
+    And the next check starts one interval I after the previous check finishes
+
+  # TestMonitorObservations
+  Scenario: Different error types belong to the same failure streak
+    Given the monitor has completed a successful check with no subscribers
+    When two subscribers join
+    Then both receive the last completed result without another pool check
+    When consecutive checks return PostgreSQL errors with different SQLSTATE codes and a hook error
+    Then checkedAt advances and unavailableSince stays at the completion time of the first failed check
+    When a check succeeds and the next check fails
+    Then the success clears unavailableSince and the new failure starts a streak at its own checkedAt
+
+  # TestSlowPingSubscriberSeesRecovery
+  Scenario: A busy subscriber receives the latest state without delaying a fast subscriber
+    Given one subscriber blocks in its callback for the first success and a second subscriber accepts every update
+    When the monitor publishes several failures followed by a recovery
+    Then the fast subscriber sees the failures and recovery while the slow subscriber is still blocked
+    When the slow subscriber's callback is released
+    Then its next observation has the recovery's checkedAt and a zero unavailableSince
+
+  # TestPingCheckDeadlineStartsFailureStreak, TestMonitorCancellation
+  Scenario Outline: The outcome of an interrupted check depends on which context ended
+    Given a check is in progress and a subscriber is waiting for its first observation
+    When <event>
+    Then <result>
+
+    Examples:
+      | event                                                                          | result                                                                      |
+      | the check times out while the monitor is active and the check returns an error | the subscriber receives the first failure with unavailableSince = checkedAt |
+      | the monitor context is canceled and the check returns an error                 | the monitor publishes no observation and the waiting subscriber exits       |
+
+  # TestSlowPingSubscriberSeesRecovery
+  Scenario: Canceling one subscription leaves the monitor and the other subscription active
+    Given two observers are waiting for the next result with separate contexts
+    When the first observer's context is canceled and its WatchAvailability call returns
+    Then only the second observer receives the result of the next completed Ping
+
+  # TestPingModuleOptions, TestPoolAndPingNames, TestPingModuleRequiresMatchingPool, TestPingSQLStateNamedPools
+  Scenario Outline: Fx matches the monitor to its pool by name and validates durations when building the graph
+    Given the application declares <pool> and configures PingModuleFor with <name> and <settings>
+    When fx.New is called
+    Then <result>
+
+    Examples:
+      | pool            | name          | settings                        | result                                  |
+      | an unnamed pool | an empty name | defaults                        | an untagged *Ping is available          |
+      | a named pool    | the same name | 0 < timeout = interval          | *Ping is available with the same Fx tag |
+      | only replica    | primary       | 0 < timeout < interval          | Fx reports a missing primary dependency |
+      | a matching pool | the same name | nonpositive timeout or interval | Fx reports a duration constraint error  |
+      | a matching pool | the same name | timeout greater than interval   | Fx reports a duration constraint error  |
+
+  # TestExternalPoolMonitorRejectsRestart, TestServiceRestartAfterInterruptedStop.
+  Scenario: A monitor instance supports one Start and Stop cycle
+    Given the Fx graph includes an external pool and PingModuleFor with no application consumer
+    Then no periodic checks run before Start
+    When the application starts with no subscribers and the first interval elapses
+    Then the monitor begins checking its pool
+    When the application calls Stop normally
+    Then the monitor stops and a new subscription returns immediately without delivering the saved result
+    And a second Start on the same application returns a monitor restart error
+
+  # TestPingMonitorStopDeadline
+  Scenario: The Stop context limits how long shutdown waits for the monitor
+    Given shutdown has canceled the monitor context and its goroutine is still running
+    When the OnStop hook's context deadline expires
+    Then errors.Is matches context.DeadlineExceeded
+    And the subscriber exits after the goroutine finishes and the canceled check is never published

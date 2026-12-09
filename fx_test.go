@@ -80,73 +80,15 @@ func TestMakeModuleRequiresConfig(t *testing.T) {
 }
 
 func TestMakeModuleCancelledStartDoesNotAllocatePool(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		health HealthConfig
-	}{
-		{name: "health disabled"},
-		{name: "health enabled", health: HealthConfig{
-			IsEnabled:    true,
-			Interval:     time.Second,
-			Timeout:      time.Second,
-			FailureAfter: time.Minute,
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := makeValidConfig()
-			cfg.Health = tc.health
-
-			var db *DB
-
-			app := fx.New(
-				fx.NopLogger,
-				fx.Supply(cfg),
-				HealthModule,
-				MakeModule(),
-				fx.Populate(&db),
-			)
-			if err := app.Err(); err != nil {
-				t.Fatal(err)
-			}
-
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-
-			if tc.health.IsEnabled {
-				var lifecycle capturedLifecycle
-
-				direct, err := makeLifecycleDB(
-					cfg,
-					&lifecycle,
-					nil,
-					nil,
-					connectionHealth{shutdowner: makeHealthShutdowner(&failedShutdowner{})},
-				)
-				if err != nil {
-					t.Fatal(err)
-				}
-
-				if err := lifecycle.hooks[0].OnStart(ctx); !errors.Is(err, context.Canceled) {
-					t.Fatalf("OnStart: %v", err)
-				}
-
-				if direct.Pool != nil {
-					t.Fatal("pool allocated by OnStart despite cancelled startup")
-				}
-			}
-
-			if err := app.Start(ctx); !errors.Is(err, context.Canceled) {
-				t.Fatalf("Start: %v", err)
-			}
-
-			if err := app.Stop(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-
-			if db.Pool != nil {
-				t.Fatal("pool allocated despite cancelled startup")
-			}
-		})
+	var lifecycle capturedLifecycle
+	db, err := makeLifecycleDB(makeValidConfig(), &lifecycle, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := lifecycle.hooks[0].OnStart(ctx); !errors.Is(err, context.Canceled) || db.Pool != nil {
+		t.Fatalf("cancelled start: %v pool=%v", err, db.Pool)
 	}
 }
 
@@ -197,7 +139,7 @@ func TestModuleStartsLazily(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var lifecycle capturedLifecycle
 
-			db, err := makeLifecycleDB(unreachable, &lifecycle, nil, nil, connectionHealth{}, tc.opts...)
+			db, err := makeLifecycleDB(unreachable, &lifecycle, nil, nil, tc.opts...)
 			if err != nil {
 				t.Fatal(err)
 			}

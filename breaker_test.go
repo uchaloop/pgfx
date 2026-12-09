@@ -14,6 +14,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // testClock is a manual clock for breaker tests.
@@ -111,7 +113,11 @@ func TestBreakerConfigValidate(t *testing.T) {
 	}
 }
 
-func TestClassifyPriority(t *testing.T) {
+// Scenario Outline: An operation's outcome determines whether the breaker grants the next permit
+// Given the threshold is two and one connection failure has already occurred
+// When an operation with a permit finishes with <outcome>
+// Then the breaker responds as follows: <result>
+func TestAttemptOutcome(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -120,6 +126,7 @@ func TestClassifyPriority(t *testing.T) {
 		{name: "harmless server error and lost connection", err: errors.Join(&pgconn.PgError{Code: "42P01"}, &pgconn.ConnectError{}), want: outcomeFailure},
 		{name: "canceled wins", err: errors.Join(context.Canceled, &pgconn.ConnectError{}), want: outcomeNeutral},
 		{name: "server answered", err: &pgconn.PgError{Code: "23505"}, want: outcomeSuccess},
+		{name: "decode EOF", err: pgx.ScanArgError{Err: io.EOF}, want: outcomeNeutral},
 		{name: "application error", err: errors.New("decode"), want: outcomeNeutral},
 		{name: "nil", want: outcomeSuccess},
 		{name: "statement timeout", err: &pgconn.PgError{Code: "57014"}, want: outcomeFailure},
@@ -127,9 +134,19 @@ func TestClassifyPriority(t *testing.T) {
 		{name: "unavailable server", err: &pgconn.PgError{Code: "57P01"}, want: outcomeFailure},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := classify(tc.err); got != tc.want {
-				t.Fatalf("classify(%v) = %d, want %d", tc.err, got, tc.want)
+			breaker, _ := makeTestBreaker(t, BreakerConfig{Failures: 2, OpenFor: time.Second})
+			finish(t, breaker, io.EOF)
+			finish(t, breaker, tc.err)
+
+			switch tc.want {
+			case outcomeSuccess:
+				finish(t, breaker, io.EOF)
+				finish(t, breaker, io.EOF)
+			case outcomeNeutral:
+				finish(t, breaker, io.EOF)
 			}
+			_, _, err := breaker.Attempt(t.Context())
+			require.ErrorIs(t, err, ErrBreakerOpen)
 		})
 	}
 }
@@ -146,26 +163,22 @@ func TestClassifyScanArgBoundary(t *testing.T) {
 	}
 }
 
+// Scenario: A successful response resets the consecutive failure count
+// Given the threshold is two and one operation has already failed with a connection error
+// When the next operation succeeds and the following operation fails with a connection error
+// Then the breaker grants another operation a permit
+// When that operation also fails with a connection error
+// Then the next Attempt returns ErrBreakerOpen
 func TestAttemptOpensAfterFailures(t *testing.T) {
-	breaker, _ := makeTestBreaker(t, BreakerConfig{Failures: 3, OpenFor: time.Second})
-
-	for range 2 {
-		finish(t, breaker, &pgconn.ConnectError{})
-	}
-
+	breaker, _ := makeTestBreaker(t, BreakerConfig{Failures: 2, OpenFor: time.Second})
+	finish(t, breaker, io.EOF)
 	finish(t, breaker, nil)
 
-	if isRefused(breaker) {
-		t.Fatal("a success did not reset the failure count")
-	}
+	finish(t, breaker, io.EOF)
+	finish(t, breaker, io.EOF)
+	_, _, err := breaker.Attempt(t.Context())
+	require.ErrorIs(t, err, ErrBreakerOpen)
 
-	for range 3 {
-		finish(t, breaker, &pgconn.ConnectError{})
-	}
-
-	if !isRefused(breaker) {
-		t.Fatal("three failures did not open the breaker")
-	}
 }
 
 func openBreaker(t *testing.T, breaker *Breaker, clock *testClock) {
@@ -178,6 +191,12 @@ func openBreaker(t *testing.T, breaker *Breaker, clock *testClock) {
 	clock.Advance(breaker.cfg.OpenFor)
 }
 
+// Scenario: Only one concurrent request gets a probe when OpenFor expires
+// Given the breaker is open for one second
+// When one nanosecond remains before the interval expires
+// Then Attempt returns ErrBreakerOpen
+// When several independent operations request permits simultaneously at exactly one second
+// Then one operation gets a permit and the others get ErrBreakerOpen
 func TestAttemptHalfOpenSingleProbe(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -189,7 +208,11 @@ func TestAttemptHalfOpenSingleProbe(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			breaker, clock := makeTestBreaker(t, BreakerConfig{Failures: 1, OpenFor: time.Second})
-			openBreaker(t, breaker, clock)
+			finish(t, breaker, io.EOF)
+			clock.Advance(time.Second - time.Nanosecond)
+			_, _, err := breaker.Attempt(t.Context())
+			require.ErrorIs(t, err, ErrBreakerOpen)
+			clock.Advance(time.Nanosecond)
 
 			var (
 				granted atomic.Int32
@@ -203,6 +226,8 @@ func TestAttemptHalfOpenSingleProbe(t *testing.T) {
 					if err == nil {
 						granted.Add(1)
 						probe.Store(attempt)
+					} else {
+						assert.ErrorIs(t, err, ErrBreakerOpen)
 					}
 				})
 			}
@@ -215,40 +240,61 @@ func TestAttemptHalfOpenSingleProbe(t *testing.T) {
 
 			probe.Load().Done(tc.probe)
 
-			if isRefused(breaker) == tc.isClosed {
-				t.Fatalf("closed = %t, want %t", !isRefused(breaker), tc.isClosed)
+			if !tc.isClosed {
+				clock.Advance(time.Second - time.Nanosecond)
+				_, _, err := breaker.Attempt(t.Context())
+				require.ErrorIs(t, err, ErrBreakerOpen)
+				clock.Advance(time.Nanosecond)
+				_, next, err := breaker.Attempt(t.Context())
+				require.NoError(t, err)
+				next.Release()
+				return
 			}
+			_, first, err := breaker.Attempt(t.Context())
+			require.NoError(t, err)
+			_, second, err := breaker.Attempt(t.Context())
+			require.NoError(t, err)
+			first.Release()
+			second.Release()
 		})
 	}
 }
 
+// Scenario Outline: The current probe's outcome determines which permits the breaker grants next
+// Given the breaker has granted one probe after OpenFor expired
+// When the owner completes the probe with <outcome>
+// Then <admission>
 func TestAttemptNeutralKeepsState(t *testing.T) {
-	breaker, clock := makeTestBreaker(t, BreakerConfig{Failures: 1, OpenFor: time.Second})
-	openBreaker(t, breaker, clock)
+	for _, tc := range []struct {
+		name string
+		end  func(*Attempt)
+	}{
+		{"application error", func(a *Attempt) { a.Done(errors.New("application error")) }},
+		{"release", (*Attempt).Release},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			breaker, clock := makeTestBreaker(t, BreakerConfig{Failures: 1, OpenFor: time.Second})
+			openBreaker(t, breaker, clock)
+			_, probe, err := breaker.Attempt(t.Context())
+			require.NoError(t, err)
+			tc.end(probe)
 
-	_, probe, err := breaker.Attempt(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	probe.Done(errors.New("application error"))
-
-	_, next, err := breaker.Attempt(context.Background())
-	if err != nil {
-		t.Fatalf("no new probe after a neutral end: %v", err)
-	}
-
-	if !isRefused(breaker) {
-		t.Fatal("a second probe was issued while the first one is held")
-	}
-
-	next.Done(nil)
-
-	if isRefused(breaker) {
-		t.Fatal("the new probe did not close the breaker")
+			_, next, err := breaker.Attempt(t.Context())
+			require.NoError(t, err)
+			_, _, err = breaker.Attempt(t.Context())
+			require.ErrorIs(t, err, ErrBreakerOpen)
+			next.Done(nil)
+			assert.False(t, isRefused(breaker))
+		})
 	}
 }
 
+// Scenario: An expired probe cannot close the breaker after a replacement is issued
+// Given a probe was held for the entire OpenFor interval and a new probe has replaced it
+// When the previous owner reports success
+// Then an independent operation still gets ErrBreakerOpen
+// When the new owner reports success
+// Then an independent operation gets a permit
 func TestAttemptLateDoneIgnored(t *testing.T) {
 	breaker, clock := makeTestBreaker(t, BreakerConfig{Failures: 1, OpenFor: time.Second})
 	openBreaker(t, breaker, clock)
@@ -278,20 +324,22 @@ func TestAttemptLateDoneIgnored(t *testing.T) {
 	}
 }
 
+// Scenario: Only the first completion counts for each permit
+// Given the threshold is two and an operation has a permit
+// When a connection failure is reported twice for the same permit
+// Then the next operation gets a permit
+// And its own connection failure reaches the threshold
 func TestAttemptDoneTwice(t *testing.T) {
-	breaker, _ := makeTestBreaker(t, BreakerConfig{Failures: 1, OpenFor: time.Second})
+	breaker, _ := makeTestBreaker(t, BreakerConfig{Failures: 2, OpenFor: time.Second})
+	_, attempt, err := breaker.Attempt(t.Context())
+	require.NoError(t, err)
 
-	_, attempt, err := breaker.Attempt(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	attempt.Done(io.EOF)
+	attempt.Done(io.EOF)
+	finish(t, breaker, io.EOF)
+	_, _, err = breaker.Attempt(t.Context())
+	require.ErrorIs(t, err, ErrBreakerOpen)
 
-	attempt.Done(nil)
-	attempt.Done(&pgconn.ConnectError{})
-
-	if isRefused(breaker) {
-		t.Fatal("a second Done was counted")
-	}
 }
 
 func TestAttemptReleaseOnce(t *testing.T) {
@@ -349,19 +397,26 @@ func TestAttemptNested(t *testing.T) {
 	}
 }
 
+// Scenario: The outer operation accounts for a nested operation on the same connection
+// Given the threshold is one and the outer operation has a permit
+// When a nested operation using its context fails and the outer operation succeeds
+// Then a new operation using the old context gets its own permit
+// And a failure in this new operation opens the breaker
 func TestAttemptCtxAfterDone(t *testing.T) {
 	breaker, _ := makeTestBreaker(t, BreakerConfig{Failures: 1, OpenFor: time.Second})
+	ctx, outer, err := breaker.Attempt(t.Context())
+	require.NoError(t, err)
+	_, nested, err := breaker.Attempt(ctx)
+	require.NoError(t, err)
+	nested.Done(io.EOF)
+	outer.Done(nil)
 
-	ctx, outer, err := breaker.Attempt(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, next, err := breaker.Attempt(ctx)
+	require.NoError(t, err)
+	next.Done(io.EOF)
+	_, _, err = breaker.Attempt(ctx)
+	require.ErrorIs(t, err, ErrBreakerOpen)
 
-	outer.Done(&pgconn.ConnectError{})
-
-	if _, _, err := breaker.Attempt(ctx); !errors.Is(err, ErrBreakerOpen) {
-		t.Fatalf("Attempt with a finished operation's ctx = %v, want ErrBreakerOpen", err)
-	}
 }
 
 func TestAttemptNestedStaleProbe(t *testing.T) {
@@ -399,16 +454,21 @@ func TestAttemptNestedStaleProbe(t *testing.T) {
 	}
 }
 
+// Scenario: A disabled breaker allows operations after any number of failures
+// Given the failure threshold for the connection is Failures=0
+// When several consecutive operations fail with connection errors
+// Then the breaker grants the next operation a permit
 func TestNilBreakerGrants(t *testing.T) {
 	var breaker *Breaker
-
-	ctx, attempt, err := breaker.Attempt(context.Background())
-	if err != nil || ctx == nil || attempt == nil {
-		t.Fatalf("Attempt on a nil breaker = %v, %v, %v", ctx, attempt, err)
+	for range 4 {
+		ctx, attempt, err := breaker.Attempt(t.Context())
+		require.NoError(t, err)
+		require.NotNil(t, ctx)
+		require.NotNil(t, attempt)
+		attempt.Done(io.EOF)
+		attempt.Release()
 	}
 
-	attempt.Done(&pgconn.ConnectError{})
-	attempt.Release()
 }
 
 func TestClassifyCancelInsideDecodeBoundary(t *testing.T) {

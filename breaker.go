@@ -14,12 +14,12 @@ import (
 type BreakerConfig struct {
 	// Failures is the number of consecutive failed operations that opens the
 	// breaker. Zero disables the breaker.
-	Failures int `env:"FAILURES" envDescription:"Consecutive failed operations that open the connection breaker; zero disables it."`
+	Failures int `env:"FAILURES" envDoc:"Consecutive failed operations that open the connection breaker; zero disables it."`
 
 	// OpenFor is how long the breaker refuses operations before it lets one
 	// probe through. It also bounds how long an unfinished probe holds its
 	// permit.
-	OpenFor time.Duration `env:"OPEN_FOR" envDescription:"How long an open breaker refuses operations before one probe; required when failures is set."`
+	OpenFor time.Duration `env:"OPEN_FOR" envDoc:"How long an open breaker refuses operations before one probe; required when failures is set."`
 }
 
 type breakerState uint8

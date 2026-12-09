@@ -1,0 +1,74 @@
+Feature: Reading from available databases in priority order
+
+  # TestReadWithFallbackRejectsInput
+  Scenario Outline: An invalid database list or callback prevents reads
+    Given the caller supplies <input>
+    When the caller invokes ReadWithFallback
+    Then the function returns the zero value and an error without performing a read
+
+    Examples:
+      | input                                                  |
+      | an empty database list                                 |
+      | a list with nil after a valid database                 |
+      | a list containing one database and a nil read callback |
+
+  # TestReadWithFallbackOrder
+  Scenario: The first successful read ends the search
+    Given three databases are listed in priority order and a request context is available
+    When the first database is unavailable and the second returns 7
+    Then the function returns 7 with no error
+    And the read callback runs on the first and second databases in that order with the original context
+
+  # TestReadWithFallbackErrors, TestReadWithFallbackConnectTimeout, TestReadWithFallbackConnectionLimit
+  Scenario Outline: Fallback occurs only when the database is unavailable
+    Given the original context is active and the fallback database can return 7
+    When the first read returns 99 and <error>
+    Then <result>
+
+    Examples:
+      | error                                                  | result                                                                     |
+      | a TLS error, EOF, or a closed connection               | the fallback database is queried and the function returns 7 with no error  |
+      | SQLSTATE 28P01, 53300, or 57P03                        | the fallback database is queried and the function returns 7 with no error  |
+      | ErrBreakerOpen                                         | the fallback database is queried and the function returns 7 with no error  |
+      | a connection deadline exceeded error                   | the fallback database is queried and the function returns 7 with no error  |
+      | an operation deadline exceeded error or SQLSTATE 57014 | the function returns 0 and an error without querying the fallback database |
+      | ErrNoRows or a SQLSTATE 42601 query error              | the function returns 0 and an error without querying the fallback database |
+      | a decoding error wrapping EOF                          | the function returns 0 and an error without querying the fallback database |
+
+  # TestReadWithFallbackJoinedErrors
+  Scenario Outline: Every branch of a joined error must indicate unavailability for fallback to occur
+    Given the original context is active and the fallback database is available
+    When the first database returns a joined error containing <causes>
+    Then <decision>
+
+    Examples:
+      | causes                 | decision                                                              |
+      | EOF and ErrBreakerOpen | the read is attempted on the fallback database                        |
+      | EOF and ErrNoRows      | the original error is returned without querying the fallback database |
+
+  # TestReadWithFallbackCancellation
+  Scenario Outline: Context cancellation stops further attempts
+    Given the caller supplies two databases
+    When the context is canceled <timing>
+    Then the function returns the zero value and an error matching context.Canceled
+    And the read callback runs <count> times
+
+    Examples:
+      | timing                                                  | count |
+      | before the first read                                   | 0     |
+      | during the first read, which returns a connection error | 1     |
+
+  # TestReadWithFallbackStopsOnQueryError
+  Scenario: A single attempt preserves the original query error
+    Given the caller supplies two databases
+    When the first database returns a nonzero result and a SQLSTATE 42P01 error
+    Then the function returns the zero value and the same error object
+    And the second database is never queried
+
+  # TestReadWithFallbackLabels
+  Scenario: After multiple attempts the error contains causes only for databases that were tried
+    Given the first and third of three databases are named db and the second is unnamed
+    When the first database returns EOF and the second returns a SQL query error
+    Then the result is zero and errors.Is matches both causes
+    And the causes are labeled "read db (1 of 3)" and "read database 2 of 3"
+    And the third database is never queried and its label is absent from the error

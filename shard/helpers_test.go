@@ -8,8 +8,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/uchaloop/pgfx"
 	"github.com/uchaloop/pgfx/shard"
 )
@@ -32,7 +35,7 @@ func halfOpen(t *testing.T, db *pgfx.DB, openFor time.Duration) {
 	t.Helper()
 
 	openBreaker(t, db)
-	time.Sleep(openFor + 10*time.Millisecond)
+	time.Sleep(openFor)
 }
 
 func isProbeAvailable(t *testing.T, db *pgfx.DB) bool {
@@ -124,18 +127,20 @@ func expectPanic(t *testing.T, run func()) {
 }
 
 func TestWritePanicNeutral(t *testing.T) {
-	breaker := pgfx.BreakerConfig{Failures: 1, OpenFor: 50 * time.Millisecond}
-	dbs := makeDBs(t, breaker, "a")
-	router := makeRouter(t, dbs, makeLayout(t, 1, 4, "a:a", "a:0-3"))
-	halfOpen(t, dbs["a"], breaker.OpenFor)
+	synctest.Test(t, func(t *testing.T) {
+		breaker := pgfx.BreakerConfig{Failures: 1, OpenFor: 50 * time.Millisecond}
+		dbs := makeDBs(t, breaker, "a")
+		router := makeRouter(t, dbs, makeLayout(t, 1, 4, "a:a", "a:0-3"))
+		halfOpen(t, dbs["a"], breaker.OpenFor)
 
-	expectPanic(t, func() {
-		_, _ = router.Write(context.Background(), 1, func(context.Context, *pgfx.DB) error { panic("boom") })
+		expectPanic(t, func() {
+			_, _ = router.Write(context.Background(), 1, func(context.Context, *pgfx.DB) error { panic("boom") })
+		})
+
+		if !isProbeAvailable(t, dbs["a"]) {
+			t.Fatal("a panic kept the probe")
+		}
 	})
-
-	if !isProbeAvailable(t, dbs["a"]) {
-		t.Fatal("a panic kept the probe")
-	}
 }
 
 func TestReadSkipsOpenMaster(t *testing.T) {
@@ -170,30 +175,32 @@ func TestReadAllOpen(t *testing.T) {
 }
 
 func TestReadKeepsUnusedProbe(t *testing.T) {
-	breaker := pgfx.BreakerConfig{Failures: 1, OpenFor: 50 * time.Millisecond}
-	dbs := makeDBs(t, breaker, "m", "r")
-	router := makeRouter(t, dbs, makeLayout(t, 1, 4, "a:m|r", "a:0-3"))
-	openBreaker(t, dbs["m"])
-	openBreaker(t, dbs["r"])
-	time.Sleep(breaker.OpenFor + 10*time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		breaker := pgfx.BreakerConfig{Failures: 1, OpenFor: 50 * time.Millisecond}
+		dbs := makeDBs(t, breaker, "m", "r")
+		router := makeRouter(t, dbs, makeLayout(t, 1, 4, "a:m|r", "a:0-3"))
+		openBreaker(t, dbs["m"])
+		openBreaker(t, dbs["r"])
+		time.Sleep(breaker.OpenFor)
 
-	var got []*pgfx.DB
+		var got []*pgfx.DB
 
-	if _, err := router.Read(context.Background(), 1, func(_ context.Context, db *pgfx.DB) (int, error) {
-		got = append(got, db)
+		if _, err := router.Read(context.Background(), 1, func(_ context.Context, db *pgfx.DB) (int, error) {
+			got = append(got, db)
 
-		return 1, nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+			return 1, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 
-	if !slices.Equal(got, []*pgfx.DB{dbs["m"]}) {
-		t.Fatalf("calls %v", got)
-	}
+		if !slices.Equal(got, []*pgfx.DB{dbs["m"]}) {
+			t.Fatalf("calls %v", got)
+		}
 
-	if !isProbeAvailable(t, dbs["r"]) {
-		t.Fatal("the replica's probe was spent although it was not read")
-	}
+		if !isProbeAvailable(t, dbs["r"]) {
+			t.Fatal("the replica's probe was spent although it was not read")
+		}
+	})
 }
 
 func TestReadShard(t *testing.T) {
@@ -214,33 +221,37 @@ func TestReadShard(t *testing.T) {
 }
 
 func TestReadPanicNeutral(t *testing.T) {
-	breaker := pgfx.BreakerConfig{Failures: 1, OpenFor: 50 * time.Millisecond}
-	dbs := makeDBs(t, breaker, "m")
-	router := makeRouter(t, dbs, makeLayout(t, 1, 4, "a:m", "a:0-3"))
-	halfOpen(t, dbs["m"], breaker.OpenFor)
+	synctest.Test(t, func(t *testing.T) {
+		breaker := pgfx.BreakerConfig{Failures: 1, OpenFor: 50 * time.Millisecond}
+		dbs := makeDBs(t, breaker, "m")
+		router := makeRouter(t, dbs, makeLayout(t, 1, 4, "a:m", "a:0-3"))
+		halfOpen(t, dbs["m"], breaker.OpenFor)
 
-	expectPanic(t, func() {
-		_, _ = router.Read(context.Background(), 1, func(context.Context, *pgfx.DB) (int, error) { panic("boom") })
+		expectPanic(t, func() {
+			_, _ = router.Read(context.Background(), 1, func(context.Context, *pgfx.DB) (int, error) { panic("boom") })
+		})
+
+		if !isProbeAvailable(t, dbs["m"]) {
+			t.Fatal("a panic in Read kept the probe")
+		}
 	})
-
-	if !isProbeAvailable(t, dbs["m"]) {
-		t.Fatal("a panic in Read kept the probe")
-	}
 }
 
 func TestReadShardPanicNeutral(t *testing.T) {
-	breaker := pgfx.BreakerConfig{Failures: 1, OpenFor: 50 * time.Millisecond}
-	dbs := makeDBs(t, breaker, "m")
-	router := makeRouter(t, dbs, makeLayout(t, 1, 4, "a:m", "a:0-3"))
-	halfOpen(t, dbs["m"], breaker.OpenFor)
+	synctest.Test(t, func(t *testing.T) {
+		breaker := pgfx.BreakerConfig{Failures: 1, OpenFor: 50 * time.Millisecond}
+		dbs := makeDBs(t, breaker, "m")
+		router := makeRouter(t, dbs, makeLayout(t, 1, 4, "a:m", "a:0-3"))
+		halfOpen(t, dbs["m"], breaker.OpenFor)
 
-	expectPanic(t, func() {
-		_, _ = router.Shards()[0].Read(context.Background(), func(context.Context, *pgfx.DB) (int, error) { panic("boom") })
+		expectPanic(t, func() {
+			_, _ = router.Shards()[0].Read(context.Background(), func(context.Context, *pgfx.DB) (int, error) { panic("boom") })
+		})
+
+		if !isProbeAvailable(t, dbs["m"]) {
+			t.Fatal("a panic in Shard.Read kept the probe")
+		}
 	})
-
-	if !isProbeAvailable(t, dbs["m"]) {
-		t.Fatal("a panic in Shard.Read kept the probe")
-	}
 }
 
 func TestReadUsesRouteSnapshot(t *testing.T) {
@@ -301,30 +312,104 @@ func TestReadUsesRouteSnapshot(t *testing.T) {
 	}
 }
 
-func TestEachLimit(t *testing.T) {
+func makeEachLimitRouter(t *testing.T) *shard.Router[int64] {
+	t.Helper()
 	dbs := makeDBs(t, defaultBreaker, "a", "b", "c", "d")
-	router := makeRouter(t, dbs, makeLayout(t, 1, 4, "a:a;b:b;c:c;d:d", "a:0;b:1;c:2;d:3"))
+	return makeRouter(t, dbs, makeLayout(t, 1, 4, "a:a;b:b;c:c;d:d", "a:0;b:1;c:2;d:3"))
+}
 
-	var running, peak atomic.Int32
+// Scenario: With a limit of two, the third handler waits for a slot
+// Given the current layout contains shards a, b, c and d
+// When Router.Each runs with a limit of two and the first two handlers wait for permission to proceed
+// Then the third handler waits until one of them finishes
+// When the handlers are allowed to finish
+// Then at most two handlers run concurrently for the rest of the traversal
+func TestEachLimitBoundsConcurrency(t *testing.T) {
+	router := makeEachLimitRouter(t)
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		done := make(chan error, 1)
+		var started atomic.Int32
+		go func() {
+			done <- router.Each(t.Context(), 2, func(context.Context, shard.Shard) error {
+				started.Add(1)
+				<-release
+				return nil
+			})
+		}()
+		synctest.Wait()
 
-	err := router.Each(context.Background(), 2, func(context.Context, shard.Shard) error {
-		now := running.Add(1)
-		defer running.Add(-1)
-
-		for {
-			old := peak.Load()
-			if now <= old || peak.CompareAndSwap(old, now) {
-				break
-			}
+		// Each release permits exactly one more handler to start.
+		for want := int32(2); want <= 4; want++ {
+			require.Equal(t, want, started.Load())
+			release <- struct{}{}
+			synctest.Wait()
 		}
+		release <- struct{}{}
+		require.NoError(t, <-done)
+	})
+}
 
-		time.Sleep(20 * time.Millisecond)
-
+// Scenario: A successful traversal processes each shard exactly once
+// Given the current layout contains shards a, b, c and d
+// When Router.Each runs with a limit of two and all handlers succeed
+// Then the traversal returns nil
+// And the handler runs exactly once for each of shards a, b, c and d in any order
+func TestEachLimitVisitsEveryShardOnce(t *testing.T) {
+	router := makeEachLimitRouter(t)
+	names := make(chan string, 4)
+	err := router.Each(t.Context(), 2, func(_ context.Context, s shard.Shard) error {
+		select {
+		case names <- s.Name:
+		default:
+			return errors.New("unexpected extra shard")
+		}
 		return nil
 	})
-	if err != nil || peak.Load() > 2 {
-		t.Fatalf("peak %d, err %v", peak.Load(), err)
+	require.NoError(t, err)
+	close(names)
+	var visited []string
+	for name := range names {
+		visited = append(visited, name)
 	}
+	require.ElementsMatch(t, []string{"a", "b", "c", "d"}, visited)
+}
+
+// Scenario: Traversal waits for the last handler to finish
+// Given a traversal of four shards is running with a limit of two
+// And three handlers have succeeded and the fourth is still running
+// Then Router.Each has not yet returned
+// When the fourth handler succeeds
+// Then Router.Each returns nil
+func TestEachLimitWaitsForLastHandler(t *testing.T) {
+	router := makeEachLimitRouter(t)
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		done := make(chan error, 1)
+		var completed atomic.Int32
+		go func() {
+			done <- router.Each(t.Context(), 2, func(_ context.Context, s shard.Shard) error {
+				if s.Name == "d" {
+					<-release
+				}
+				completed.Add(1)
+				return nil
+			})
+		}()
+		synctest.Wait()
+		assert.Equal(t, int32(3), completed.Load())
+		select {
+		case <-done:
+			close(release)
+			t.Fatal("Each returned before the last handler finished")
+		default:
+		}
+
+		close(release)
+		require.NoError(t, <-done)
+		require.Equal(t, int32(4), completed.Load())
+	})
 }
 
 func TestEach(t *testing.T) {

@@ -9,15 +9,15 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// healthHookError preserves the cause while identifying application hook failures
+// connectHookError preserves the cause while identifying application hook failures
 // inside pgconn.ConnectError. Its message and errors.Is/errors.As behavior stay intact.
-type healthHookError struct{ err error }
+type connectHookError struct{ err error }
 
-func (e *healthHookError) Error() string { return e.err.Error() }
+func (e *connectHookError) Error() string { return e.err.Error() }
 
-func (e *healthHookError) Unwrap() error { return e.err }
+func (e *connectHookError) Unwrap() error { return e.err }
 
-func wrapHealthHookError(err error) error {
+func wrapConnectHookError(err error) error {
 	if err == nil {
 		return nil
 	}
@@ -27,10 +27,10 @@ func wrapHealthHookError(err error) error {
 		return err
 	}
 
-	return &healthHookError{err: err}
+	return &connectHookError{err: err}
 }
 
-func wrapHealthConnectHooks(cfg *pgxpool.Config) {
+func wrapConnectHooks(cfg *pgxpool.Config) {
 	before := cfg.BeforeConnect
 	cfg.BeforeConnect = func(ctx context.Context, connCfg *pgx.ConnConfig) error {
 		if before != nil {
@@ -39,15 +39,15 @@ func wrapHealthConnectHooks(cfg *pgxpool.Config) {
 			}
 		}
 
-		connCfg.Config.AfterConnect = wrapHealthConnectHook(connCfg.Config.AfterConnect)
-		connCfg.ValidateConnect = wrapHealthConnectHook(connCfg.ValidateConnect)
+		connCfg.Config.AfterConnect = wrapConnectHook(connCfg.Config.AfterConnect)
+		connCfg.ValidateConnect = wrapConnectHook(connCfg.ValidateConnect)
 
 		if hook := connCfg.AfterNetConnect; hook != nil {
 			connCfg.AfterNetConnect = func(ctx context.Context, cfg *pgconn.Config, conn net.Conn) (net.Conn, error) {
 				result, err := hook(ctx, cfg, conn)
 				if err != nil {
 					// pgx closes the returned connection when AfterNetConnect fails.
-					return result, wrapHealthHookError(err)
+					return result, wrapConnectHookError(err)
 				}
 
 				return result, nil
@@ -58,12 +58,12 @@ func wrapHealthConnectHooks(cfg *pgxpool.Config) {
 	}
 }
 
-func wrapHealthConnectHook(hook func(context.Context, *pgconn.PgConn) error) func(context.Context, *pgconn.PgConn) error {
+func wrapConnectHook(hook func(context.Context, *pgconn.PgConn) error) func(context.Context, *pgconn.PgConn) error {
 	if hook == nil {
 		return nil
 	}
 
 	return func(ctx context.Context, conn *pgconn.PgConn) error {
-		return wrapHealthHookError(hook(ctx, conn))
+		return wrapConnectHookError(hook(ctx, conn))
 	}
 }

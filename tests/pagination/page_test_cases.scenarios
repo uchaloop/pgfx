@@ -1,0 +1,78 @@
+Feature: Fetching pages through a pool or a transaction
+
+  # TestInvalidPageSpecs, TestCollectPageRejectsBeforeQuery
+  Scenario Outline: The specification is validated before the database is queried
+    Given valid SQL for the selected specification
+    When the caller supplies <specification>
+    Then the outcome is <result>
+
+    Examples:
+      | specification                                         | result                        |
+      | valid Bounds or a pointer to them                     | one query for a nonempty page |
+      | a valid Selection or a pointer to it                  | one query for a nonempty page |
+      | nil or a typed nil pointer of either type             | ErrBounds, zero queries       |
+      | a zero-value Selection, zero Limit or negative Offset | ErrBounds, zero queries       |
+
+  # TestBoundsRequireExactMarkers, TestPageOrderMarker, TestSkipPageDollarQuote
+  Scenario: SQL validation recognizes only actual parameter markers
+    Given Bounds requires @limit and @offset, and Selection also requires exactly one @order
+    When a required marker appears only inside quotes, a dollar-quoted string, a comment or a longer name
+    Then validation rejects the query before calling Query
+    And validation also rejects a second actual @order marker for Selection
+
+  # TestCollectPageRejectsBeforeQuery, TestPageOrderMarker
+  Scenario: Caller-supplied arguments and pagination parameters are kept separate
+    Given Selection specifies the sort order and the SQL uses the same filter twice
+    When the caller supplies a filter value
+    Then both occurrences receive the same value and the original argument map is preserved
+    And Query is never called if the filter value is missing
+    And validation rejects caller-supplied limit or offset for either specification type, or order for Selection, before calling Query
+
+  # TestCollectPage, TestTotalRowHidesTotal
+  Scenario: A nonempty page takes one query
+    Given two rows contain item fields and a final total column with the value 9
+    When the caller requests a page of size 2
+    Then List contains both items in query order, mapped using db tags, and Total is 9
+    And the item struct needs no total field, the rows are closed and no further query runs
+
+  # TestCollectPageEmpty, TestCollectPagePastTheEnd
+  Scenario Outline: An empty page returns an empty list and checks Total when the offset is positive
+    Given the first query returned the expected columns and zero rows
+    When Offset is <offset> and the second query result is <second result>
+    Then List is empty and non-nil, Total is <total> and the query count is <count>
+    And any second query uses the same context, filters and sort order with Limit 1 and Offset 0
+
+    Examples:
+      | offset | second result        | total | count |
+      | 0      | not needed           | 0     | 1     |
+      | 10     | one row with total=7 | 7     | 2     |
+      | 10     | zero rows            | 0     | 2     |
+
+  # TestCollectPageRequiresTotal, TestPageRejectsExcessRows
+  Scenario: A result that violates the contract yields no partial response
+    Given the query returned rows without a final total column or more rows than Limit allows
+    When FetchPage processes the result
+    Then it returns an error and a zero-value Result and closes the returned rows
+
+  # TestCollectPageReturnsQueryError
+  Scenario Outline: The caller can identify the original error
+    Given the source returns a sentinel error during <stage>
+    When FetchPage is called
+    Then errors.Is matches the cause and FetchPage returns a zero-value Result
+    And all returned row sets are closed
+
+    Examples:
+      | stage                                                     |
+      | the first Query                                           |
+      | Scan after a successful row read                          |
+      | Rows.Err after the last row                               |
+      | Rows.Err when metadata is absent                          |
+      | the second Query for an empty page with a positive offset |
+
+  # TestFetchPageIntegration, TestPagerSelectionIntegration, TestTxFetchPageIntegration
+  Scenario: Public entry points query the selected pool or transaction
+    Given PostgreSQL contains rows matching a query with a deterministic sort order
+    When the caller reads a page through DB.FetchPage
+    Then List and Total match the query results
+    When the caller inserts a matching row in an open transaction and calls Tx.FetchPage
+    Then the result includes the transaction's uncommitted row

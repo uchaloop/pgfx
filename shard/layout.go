@@ -91,32 +91,27 @@ func (r *RangeSpec) UnmarshalText(text []byte) error {
 	return nil
 }
 
-// LayoutConfig is the serializable layout. Its parts are text values, so ENV
-// loaders (confmaker, caarlos0/env), JSON and YAML read it the same way:
+// LayoutConfig declares SHARDS_* keys for an unnamed confmaker v3 registration.
+// Nodes and ranges are JSON arrays of strings decoded by [NodeSpec.UnmarshalText]
+// and [RangeSpec.UnmarshalText]. For example, in a shell:
 //
-//	SHARDS_VERSION=7
-//	SHARDS_BUCKETS=1024
-//	SHARDS_NODES=node1:node1;node2:node2;node3:node3|node3-replica-1
-//	SHARDS_RANGES=node1:0-340;node2:341-511;node2>node3:512-600;node3:601-1023
+//	export SHARDS_VERSION=7
+//	export SHARDS_BUCKETS=4
+//	export SHARDS_NODES='["a:a-master|a-replica","b:b-master"]'
+//	export SHARDS_RANGES='["a:0-1","a>b:2","b:3"]'
 type LayoutConfig struct {
 	// Version increases with every published layout; Router.Update refuses an
 	// older one.
-	Version int64 `json:"version" yaml:"version" env:"VERSION" envDescription:"Layout version; must grow with every published layout."`
+	Version int64 `json:"version" yaml:"version" env:"SHARDS_VERSION" envDoc:"Layout version; must grow with every published layout."`
 
 	// Buckets is the number of buckets and never changes.
-	Buckets int `json:"buckets" yaml:"buckets" env:"BUCKETS" envDescription:"Number of buckets; never changes once data is written."`
+	Buckets int `json:"buckets" yaml:"buckets" env:"SHARDS_BUCKETS" envDoc:"Number of buckets; never changes once data is written."`
 
 	// Nodes lists every shard and its connections.
-	Nodes []NodeSpec `json:"nodes" yaml:"nodes" env:"NODES" envSeparator:";" envDescription:"Shards as shard:master|replica, separated by semicolons."`
+	Nodes []NodeSpec `json:"nodes" yaml:"nodes" env:"SHARDS_NODES" envDoc:"JSON array of shard:master|replica strings."`
 
 	// Ranges assigns every bucket to a shard, or to a source and a target.
-	Ranges []RangeSpec `json:"ranges" yaml:"ranges" env:"RANGES" envSeparator:";" envDescription:"Bucket ranges as shard:buckets or source>target:buckets, separated by semicolons."`
-}
-
-// EnvPrefix declares the default ENV prefix for loaders that support it, as
-// pgfx.Config does with POSTGRES_. A named instance "example" reads EXAMPLE_SHARDS_*.
-func (LayoutConfig) EnvPrefix() string {
-	return "SHARDS_"
+	Ranges []RangeSpec `json:"ranges" yaml:"ranges" env:"SHARDS_RANGES" envDoc:"JSON array of shard:buckets or source>target:buckets strings."`
 }
 
 // Validate runs the same checks as MakeLayout, so a loader can reject a bad

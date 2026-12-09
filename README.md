@@ -24,9 +24,6 @@ Requires Go 1.27.0 or later; see [go.mod](go.mod).
 go get github.com/uchaloop/pgfx
 ```
 
-This README describes the current checkout. For a published version, use the
-README at its tag. The API may change between 0.x releases.
-
 ## Quick start with Fx
 
 Supply a `Config`, register `MakeModule()` and inject `*pgfx.DB` into a consumer.
@@ -100,15 +97,16 @@ Use `pgfx.MakeModule(pgfx.WithStartupPing())` to fail startup if Ping fails.
 A consumer that queries in `OnStart`, as above, can also fail startup.
 Pools with `MinConns` may connect in the background even without startup Ping.
 
-`Config` holds connection, TLS, pool, timeout, health and breaker settings.
+`Config` holds connection, TLS, pool, timeout and breaker settings.
 `Option` values supply runtime hooks, tracers and overrides. Both Fx modules
 accept the same options as `MakeDB`; explicit options override injected defaults.
 See [Config](config.go) and [Option](options.go) for individual defaults.
 
 > **Configuration loaders:** [confmaker](https://github.com/uchaloop/confmaker)
 > can load `Config`, and [confx](https://github.com/uchaloop/confx) can provide it
-> through Fx. Both are optional. `Config` exposes ENV tags and the `POSTGRES_`
-> prefix for compatible loaders; consult their documentation for registration.
+> through Fx. Both are optional. The confmaker v3 tags declare `POSTGRES_*` keys.
+> A registration named `replica` reads `REPLICA_POSTGRES_*`. Use
+> `confmaker.WithPrefix("")` to read the base keys under an explicit name.
 
 ### Named connections
 
@@ -124,14 +122,17 @@ fx.Options(
 )
 ```
 
-Each named connection has independent options, health state and breaker.
+Each named connection has its own options and breaker.
 It is also available in the unordered `group:"pgfx"` value group and carries
 its name in `DB.Name()`. The native pool is not a separate Fx dependency;
 access it through `DB.Pool`.
 
+To monitor a named pool, register `PingModuleFor` separately with the same name.
+For the example above, add `pgfx.PingModuleFor("replica")` to `fx.Options`.
+
 Without Fx, call `MakeDB(ctx, cfg, opts...)` and `defer db.Close()` after checking
 the error. `WithStartupPing()` then pings before returning and closes the pool
-on failure. `MakeDB` never starts the Fx health monitor.
+on failure. `MakeDB` never starts the Fx ping monitor.
 
 `Timeouts.Connect` bounds connection establishment. `Statement` and `LockWait`
 set PostgreSQL startup parameters. Behind a pooler that rejects these parameters,
@@ -157,9 +158,8 @@ use pgx codecs. Strict single-row methods return `pgx.ErrNoRows` for no rows and
 `pgx.ErrTooManyRows` for more than one; optional reads return `false, nil` only
 for an empty successful query. Query and decoding failures remain errors.
 
-The following helpers assume an injected `db`, an operation `ctx` and an
-`items` table with `id bigint`, `name text` and `price bigint`. They use imports
-from the standard library, `pgx`, `pgfx` and `pgfx/page` as shown by their names.
+The examples below use an `items` table with `id bigint`, `name text` and
+`price bigint`. Bind user values as query parameters.
 
 ```go
 type Item struct {
@@ -168,209 +168,100 @@ type Item struct {
 	Price int64  `db:"price"`
 }
 
-func listItems(ctx context.Context, db *pgfx.DB) ([]Item, error) {
-	const query = `
-		SELECT
-			id,
-			name,
-			price
-		FROM items
-		ORDER BY id
-	`
-
-	return db.FetchRows[Item](ctx, query)
-}
-
 func findItem(ctx context.Context, db *pgfx.DB, id int64) (Item, bool, error) {
-	const query = `
-		SELECT
-			id,
-			name,
-			price
-		FROM items
-		WHERE id = $1
-	`
-
+	const query = "SELECT id, name, price FROM items WHERE id = $1"
 	return db.FetchOptionalRow[Item](ctx, query, id)
 }
 ```
 
-For `INSERT ... RETURNING id`, use `FetchValue[int64]`; for multiple returned
-columns, use `FetchRow[Item]`. Always bind values as query parameters.
-
-For empty results, `FetchRows` and `FetchValues` return non-nil empty slices.
-The `Into` variants
-append to the supplied slice: pass `dst[:0]` to reuse its buffer, and always use
-the returned slice. Finish consuming old results before reuse. On error they
-return nil, but the backing array may already contain writes.
+`FetchRows` and `FetchValues` return non-nil empty slices for empty results.
+Their `Into` variants append to a caller-owned slice. To reuse its buffer, finish
+consuming the previous results, pass `dst[:0]` and use the returned slice.
+On error the result is nil and the backing array may contain partial writes.
 See the [buffer examples](query_example_test.go).
 
 ### Literal LIKE searches
 
-Escape user text before adding the wildcards you intend:
-
-```go
-func searchItems(ctx context.Context, db *pgfx.DB, text string) ([]Item, error) {
-	pattern := "%" + pgfx.EscapeLike(text) + "%"
-
-	const query = `
-		SELECT
-			id,
-			name,
-			price
-		FROM items
-		WHERE name ILIKE $1
-		ORDER BY id
-	`
-
-	return db.FetchRows[Item](ctx, query, pattern)
-}
-```
-
+For a literal substring search with `ILIKE $1`, bind `"%" + pgfx.EscapeLike(text) + "%"`.
 `EscapeLike` escapes `%`, `_` and backslash for PostgreSQL's default LIKE escape.
-It is not SQL quoting or regular-expression escaping; the pattern still needs
-to be passed as a parameter.
+See the [LIKE example](helpers_example_test.go).
 
 ## Transactions
 
 `Transaction` commits on a nil callback error and rolls back on an error or
-panic; a panic continues unwinding. Use the callback's `Tx` for every operation
-in the transaction. Calling the outer `DB` uses the pool instead.
+panic. A panic then continues unwinding. Use the callback's `Tx` for every
+operation in the transaction. Calling the outer `DB` uses the pool.
 
-`TransactionValue` returns the callback's value only after a successful commit;
-any error returns a zero value. For example, using the `Item` above:
+`TransactionValue` returns the callback value after a successful commit and
+the zero value on error. Using the `Item` defined above:
 
 ```go
 func createItem(ctx context.Context, db *pgfx.DB, item Item) (int64, error) {
-	const query = `
-		INSERT INTO items (
-			id,
-			name,
-			price
-		)
-		VALUES (
-			$1,
-			$2,
-			$3
-		)
-		RETURNING
-			id
-	`
-
+	const query = "INSERT INTO items (id, name, price) VALUES ($1, $2, $3) RETURNING id"
 	return db.TransactionValue(ctx, pgx.TxOptions{}, func(tx *pgfx.Tx) (int64, error) {
-		return tx.FetchValue[int64](
-			ctx,
-			query,
-			item.ID,
-			item.Name,
-			item.Price,
-		)
+		return tx.FetchValue[int64](ctx, query, item.ID, item.Name, item.Price)
 	})
 }
 ```
 
-`Tx.Transaction` and `Tx.TransactionValue` use nested savepoints; success does
-not commit the outer transaction. `Tx.BeginNested` gives manual ownership of a
-typed savepoint. See the [transaction examples](example_test.go).
-A failed COMMIT can have an unknown outcome: retry only operations whose
-application contract makes repetition safe.
+`Tx.Transaction` and `Tx.TransactionValue` use savepoints within the outer
+transaction. With `Tx.BeginNested`, the caller owns the savepoint and must commit
+or roll it back. A failed COMMIT can leave the outcome unknown. Retry only when
+the application can safely repeat the operation. See the [transaction examples](example_test.go).
 
 ## Pagination
 
-Use a `page.Pager` to fetch numbered pages with a total count. Configure it once
-for each list. Lists can share a size policy or use different minimum, maximum,
-and default sizes.
+For a fixed SQL order, pass `page.Bounds` to `FetchPage` on a `DB` or `Tx`.
+This example uses the `Item` defined above. The final `bigint` column named
+`total` supplies the count of all matching rows.
 
 ```go
-func makeItemPager() (page.Pager, error) {
-	const minSize, maxSize, defaultSize = 1, 100, 20
-	limits, err := page.MakeLimits(minSize, maxSize, defaultSize)
-	if err != nil {
-		return page.Pager{}, err
-	}
-
-	return page.MakePager(limits, page.SortConfig{
-		Fields: page.SortFields{"name": "i.name", "id": "i.id"},
-		Tie:    "i.id",
-	})
-}
-```
-
-For each request, resolve the page number, size, and sort values. Pass the
-selection to `db.FetchPage` or `tx.FetchPage`. The query must include one
-`@order` marker, `@limit`, and `@offset`. Pass filter values in
-`pgx.NamedArgs`; pgfx supplies the three pagination parameters.
-
-```go
-type Item struct {
-	ID   int64  `db:"id"`
-	Name string `db:"name"`
-}
-
-func listItems(ctx context.Context, db *pgfx.DB, pager page.Pager,
-	number, size int, sort []string, category string,
-) (page.Result[Item], error) {
-	selection, err := pager.Resolve(number, size, sort)
+func listItems(ctx context.Context, db *pgfx.DB, number, size int) (page.Result[Item], error) {
+	bounds, err := page.MakeBounds(number, size)
 	if err != nil {
 		return page.Result[Item]{}, err
 	}
 
 	const query = `
-		SELECT i.id, i.name, count(*) OVER () AS total
-		FROM items AS i
-		WHERE i.category = @category
-		ORDER BY @order
+		SELECT id, name, price, count(*) OVER () AS total
+		FROM items
+		ORDER BY id
 		LIMIT @limit OFFSET @offset
 	`
-
-	return db.FetchPage[Item](
-		ctx,
-		query,
-		pgx.NamedArgs{"category": category},
-		selection,
-	)
+	return db.FetchPage[Item](ctx, query, nil, bounds)
 }
 ```
 
-Page numbers start at 1. A number below 1 selects the first page. A size below
-1 selects the default; positive sizes are clamped to the configured range.
-An offset that overflows returns `page.ErrBounds`. To enforce a ceiling for one
-list, use the copy returned by `limits.WithMaxOffset(maxOffset)` when creating
-its pager. Offsets above the ceiling return `page.ErrBounds` before querying.
-Choose the ceiling and a request deadline for your workload. Pass the same
-deadline-bearing context through fallback and both page reads. A ceiling
-limits depth; the exact count can still scan all matching rows.
+`MakeBounds` requires positive page numbers and sizes and applies no size cap.
+For configurable limits, create `page.MakeLimits(min, max, defaultSize)` and call
+`limits.Bounds(number, size)`. A nonpositive page number selects page 1 and a
+nonpositive size uses the default. Positive sizes are clamped to the configured
+range. An offset that overflows or exceeds a ceiling set with
+`limits.WithMaxOffset(maxOffset)` returns `page.ErrBounds`.
 
 ### Sorting
 
-For page 2, size 10, and `[]string{"name:desc"}`, the example orders by
-`i.name DESC, i.id DESC` and skips 10 rows. Configure public field names with
-trusted, application-defined SQL expressions and choose a trusted unique tie column so rows with equal
-names have a consistent order.
-
-`Resolve` uses the first recognized field, ignoring case and surrounding
-spaces. Only `desc` selects descending order. With no recognized field, the
-pager orders by the tie column ascending.
+For caller-selected sorting, configure a `page.Pager` once with `page.MakePager`,
+trusted SQL expressions for public sort fields and a unique tie-breaker column.
+Call `pager.Resolve(number, size, sort)` per request and pass its selection to
+`FetchPage` with exactly one `@order` marker plus `@limit` and `@offset`. Supply
+filter values in `pgx.NamedArgs`. The pager uses the first recognized field,
+ignoring case and surrounding spaces. Only `desc` selects descending order.
+With no recognized field, it sorts by the tie-breaker ascending. For explicit
+multi-column ordering, use `Sortable.OrderBy`. See the [pagination example](query_example_test.go)
+and [sorting API](page/sort.go).
 
 ### Results and query cost
 
-`Result.List` contains the page rows; `Result.Total` counts all matching rows.
-Return a final `bigint` column named `total`, usually `count(*) OVER () AS total`.
-If the query needs distinct items, deduplicate before computing the window count.
-FetchPage returns an error and discards the partial list if the query returns more rows than requested. A full count and a deep offset can both be expensive.
+`Result.List` holds the rows and is non-nil even for an empty page. `Result.Total`
+counts all matches. Deduplicate before computing the window count when needed.
+Excess rows produce an error and discard the partial result. Both counting and
+deep offsets can be expensive.
 
-An empty page has a non-nil list. If a positive offset yields no rows, pgfx
-repeats the query with limit 1 and offset 0 to read the total. Use a repeatable-read
-transaction when both reads must see the same snapshot.
-
-### Queries with their own order
-
-For a fixed SQL order such as `ORDER BY id`, pass `page.Bounds` directly to
-`FetchPage` and use only `@limit` and `@offset` for pagination.
-`page.MakeBounds(number, size)` requires positive inputs and applies no size cap.
-Use `limits.Bounds(number, size)` to apply your configured defaults and limits.
-For explicit multi-column sorting, see [Sortable.OrderBy](page/sort.go) and the
-[query example](query_example_test.go).
+When a positive offset returns no rows, pgfx repeats the query with limit 1 and
+offset 0 to obtain the total. To read both statements from one PostgreSQL
+snapshot, use `Tx.FetchPage` in a repeatable-read transaction. Under read
+committed, the second statement can see concurrent commits.
 
 ## Errors
 
@@ -467,7 +358,7 @@ These mechanisms solve different problems and are optional:
 | --- | --- |
 | `ReadWithFallback` | Try another connection for an availability failure |
 | `Config.Breaker` | Refuse attempts on a repeatedly failing connection |
-| `Config.Health` | Request shutdown of the whole Fx application after sustained unavailability |
+| `PingModuleFor` | Observe pool availability |
 
 ### Read fallback
 
@@ -495,7 +386,11 @@ Consume results before returning; do not return live `Rows` or `Tx`.
 Fallback follows `IsUnavailable`, not every error: statement/decoding errors,
 missing rows and ordinary operation deadlines do not trigger it. A connection
 establishment timeout may allow fallback while the caller's context is live.
-All attempts share that context; replicas may lag. See [ReadWithFallback](fallback.go).
+All attempts share the caller's context. Wrap the entire `FetchPage` call
+in the callback so each attempt performs all its reads on the selected
+database. Each retry starts a fresh read and replicas may lag. If an attempt
+needs a consistent snapshot, begin its repeatable-read transaction inside the
+callback. See [ReadWithFallback](fallback.go).
 
 ### Connection breaker
 
@@ -530,39 +425,31 @@ Outside an attempt, tracing accounts for individual commands, not whole transact
 A disabled breaker grants attempts without recording them. See [Breaker](breaker.go)
 for error classification, nested attempts and probe lifetime.
 
-### Health shutdown
+### Pool availability
 
-Enable health only when loss of that database should stop the whole application.
-For independent shards, prefer their breakers. This fragment assumes `cfg` is
-the connection configuration and `registerQuery` is the Quick start consumer:
+`pgxpool` discards unusable connections and opens replacements as needed.
+After PostgreSQL recovers, a later acquisition can succeed through the same pool.
 
-```go
-cfg.Health = pgfx.HealthConfig{
-	IsEnabled:    true,
-	Interval:     5 * time.Second,
-	Timeout:      time.Second,
-	FailureAfter: 30 * time.Second,
-}
+For an Fx pool named `primary`, choose the checks your service needs.
 
-fx.Options(
-	fx.Supply(cfg),
-	pgfx.HealthModule,
-	pgfx.MakeModule(pgfx.WithHealthSQLStates(pgfx.DefaultHealthSQLStates()...)),
-	fx.Invoke(registerQuery),
-)
-```
+| Checks | Fx configuration |
+| --- | --- |
+| Connect on demand | `pgfx.MakeModuleFor("primary")` |
+| Verify connectivity once at startup | Add `pgfx.WithStartupPing()` to `MakeModuleFor` |
+| Monitor availability periodically | Register `pgfx.PingModuleFor("primary")` alongside the pool module |
 
-Place `HealthModule` once at the application root, not inside another module.
-All durations are required: `Timeout <= Interval <= FailureAfter`.
-SQLSTATE codes are opt-in; pass the default list explicitly or supply your own.
-Transport failures and check timeouts count independently, including pool
-saturation. Successful or ignored checks reset the failure window. Checks are
-sampled; shutdown is not an exact deadline. Startup Ping is not filtered.
+The startup check and periodic monitor can be combined. The monitor runs even
+without subscribers. By default it waits 10 seconds between a completed check
+and the next one, with a 2-second timeout. Set `WithPingInterval` and
+`WithPingTimeout` on the monitor to change these durations. Pool acquisition
+may also ping idle connections according to `ShouldPing`.
 
-Health requests exit code 1. `fx.App.Run` handles the shutdown lifecycle; manual
-Start/Stop owners must handle `app.Wait()` and propagate its exit code.
-Logs use an injected `*slog.Logger` or `slog.Default()` without raw errors.
-See [HealthConfig](health.go) and the [complete health example](examples/health/main.go).
+Subscribe to the named `*pgfx.Ping` through `WatchAvailability`. Its callback
+receives `unavailableSince` and `checkedAt` for the latest completed check.
+Consecutive failures retain the start of the outage; the first successful
+check reports a zero `unavailableSince`. Pool saturation can also cause a
+check to time out. Slow subscribers receive the latest observation when they
+resume and can skip intermediate checks.
 
 ## Sharding
 
@@ -573,26 +460,19 @@ Keep the formula and bucket count unchanged after data is written.
 
 Supply a `shard.LayoutConfig` with connection names and complete, non-overlapping
 ranges. Named `MakeModuleFor` connections are already in `group:"pgfx"`.
-This provider fragment assumes `layoutCfg` is supplied by your application:
+Register a router
+consumer and enable `Config.Breaker` on each referenced connection. The
+[sharding example](examples/sharding/README.md) shows the Fx wiring.
+With confmaker v3, an unnamed registration reads the following environment
+variables. Each node or range is one string in a JSON array. Here bucket 2
+is migrating from shard a to shard b:
 
-```go
-fx.Provide(fx.Annotate(
-	func(dbs []*pgfx.DB) (*shard.Router[int64], error) {
-		layout, err := shard.MakeLayout(layoutCfg)
-		if err != nil {
-			return nil, err
-		}
-
-		return shard.MakeRouter(shard.ModuloBuckets[int64](layoutCfg.Buckets), layout, dbs)
-	},
-	fx.ParamTags(`group:"pgfx"`),
-))
+```sh
+export SHARDS_VERSION=7
+export SHARDS_BUCKETS=4
+export SHARDS_NODES='["a:a-master|a-replica","b:b-master"]'
+export SHARDS_RANGES='["a:0-1","a>b:2","b:3"]'
 ```
-
-Enable `Config.Breaker` on every referenced connection and register a router
-consumer. Connection names select destinations, not the order of the Fx group.
-`LayoutConfig` supports text forms such as `a:a-master|a-replica` for nodes,
-`a:0-511` for active ranges and `a>b:0-511` while moving a range.
 
 | Router operation | Use |
 | --- | --- |
@@ -604,58 +484,24 @@ consumer. Connection names select destinations, not the order of the Fx group.
 | `Update` | Validate a transition and atomically replace the local layout with a newer version |
 
 `Write` can partially succeed: inspect per-shard results even when it returns
-an error. Cross-shard writes are not atomic. `Partition` only groups data;
-it neither executes SQL nor retries, and keeps duplicate keys. Its item copies
-are shallow. Collapse duplicates appropriately before a batched upsert;
-maximum version is valid for full snapshots, not increments.
-
-A move follows active A -> migrating A>B -> active B; rollback to A is allowed.
-While migrating, writes go to both and reads use the source. Every write must be
-safe to retry; concurrent full snapshots need comparable versions, a rule for
-equal versions and versioned deletes. Copying must follow the same rules.
-The application coordinates all writers, finishes old-version work or fences
-stale writes before cutover, and copies/verifies/cleans up data. `Update` does
-not perform these steps. Routing is not an authorization check.
+an error. During migration, writes go to both shards and reads use the source.
+The application owns data copying, safe retries and coordination of cutover.
+Replica reads can be stale; use the owning database for operations that lock
+or delete queue entries.
 
 See the [complete Fx and transaction examples](examples/sharding/README.md),
 the [routing example](shard/example_test.go) and [package contracts](shard/doc.go).
-Replica fallback does not support queue processing with row locks or deletion.
 
 ## Testing
 
-Import `pgfx/test` as `pgfxtest` to connect tests to an existing PostgreSQL:
-
-```go
-func TestDatabase(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-
-	db, err := pgfxtest.MakeDB(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(db.Close)
-
-	value, err := db.FetchValue[int](ctx, "SELECT 1")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if value != 1 {
-		t.Fatalf("value = %d", value)
-	}
-}
-```
-
-Set `PGFX_TEST_HOST` and `PGFX_TEST_DATABASE`; optional variables include
-`PGFX_TEST_USER`, `PGFX_TEST_PASSWORD`, `PGFX_TEST_TLS_MODE` and
-`PGFX_TEST_MAX_CONNS`. TLS defaults to disabled for local tests.
-`MakeDB` verifies readiness with Ping. The helper does not create databases,
-isolate data, migrate schemas or skip tests. Use `pgfxtest.Config()` when you
-need to adjust configuration before creating the pool. See [test package](test/db.go).
+Use `pgfxtest.MakeDB(ctx)` to open and ping a test-owned pool against an existing
+PostgreSQL database. Register `t.Cleanup(db.Close)` after checking the error.
+Set `PGFX_TEST_HOST` and `PGFX_TEST_DATABASE`. For credentials, TLS, pool sizing
+or configuration overrides, see the [pgfxtest package](pgfxtest/db.go).
+Tests own their schema, fixtures and cleanup.
 
 ## Reference
 
-- [API reference](https://pkg.go.dev/github.com/uchaloop/pgfx), [page](https://pkg.go.dev/github.com/uchaloop/pgfx/page) and [test](https://pkg.go.dev/github.com/uchaloop/pgfx/test) for published versions.
-- Current source: [package overview](doc.go), [shard API](shard/doc.go), [query examples](query_example_test.go), [transaction examples](query_example_test.go#L159).
+- [API reference](https://pkg.go.dev/github.com/uchaloop/pgfx), [page](https://pkg.go.dev/github.com/uchaloop/pgfx/page) and [pgfxtest](https://pkg.go.dev/github.com/uchaloop/pgfx/pgfxtest) for published versions.
+- Current source: [package overview](doc.go), [shard API](shard/doc.go), [query examples](query_example_test.go), [transaction examples](example_test.go).
 - [Contributing and local checks](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE).

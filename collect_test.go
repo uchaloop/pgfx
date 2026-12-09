@@ -10,6 +10,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type fakeQuerier struct {
@@ -143,168 +145,97 @@ func (*fakeRows) Conn() *pgx.Conn {
 	return nil
 }
 
-func TestCollectManyStructRows(t *testing.T) {
-	type order struct {
-		ID     int64 `db:"id"`
-		Amount int64 `db:"amount"`
-	}
+// Scenario Outline: Fetch all rows in the order returned
+// Given a query with two arguments returns two rows
+// When the application calls <method> with the original context, SQL, and arguments
+// Then the transaction receives exactly one query with the same context, SQL, and arguments in the same order
+// And the result contains <values> in the order returned, with no error
+// And the result set is closed
+func TestTxFetchLists(t *testing.T) {
+	const query = "select results where tenant = $1 and active = $2"
+	args := []any{"tenant", true}
+	for _, method := range []string{"FetchRows", "FetchValues"} {
+		t.Run(method, func(t *testing.T) {
+			ctx := t.Context()
+			rows := makeWarehouseRows(2, 1)
+			if method == "FetchValues" {
+				rows = makeFakeRows([]string{"id"}, []any{int64(2)}, []any{int64(1)})
+			}
+			native := &fakeNativeTx{rows: rows}
+			tx := makeTx(native)
 
-	rows := makeFakeRows(
-		[]string{"id", "amount"},
-		[]any{int64(1), int64(100)},
-		[]any{int64(2), int64(200)},
-	)
+			if method == "FetchRows" {
+				got, err := tx.FetchRows[warehouse](ctx, query, args...)
+				require.NoError(t, err)
+				assert.Equal(t, []warehouse{{ID: 2, CityEng: "Istanbul"}, {ID: 1, CityEng: "Istanbul"}}, got)
+			} else {
+				got, err := tx.FetchValues[int64](ctx, query, args...)
+				require.NoError(t, err)
+				assert.Equal(t, []int64{2, 1}, got)
+			}
 
-	got, err := collectMany(
-		context.Background(),
-		fakeQuerier{rows: rows},
-		pgx.RowToStructByNameLax[order],
-		"select",
-	)
-	if err != nil {
-		t.Fatalf("collectMany: %v", err)
-	}
-
-	want := []order{{ID: 1, Amount: 100}, {ID: 2, Amount: 200}}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("collectMany = %#v, want %#v", got, want)
-	}
-
-	if !rows.isClosed {
-		t.Fatal("collectMany did not close rows")
-	}
-}
-
-func TestCollectOneStructRow(t *testing.T) {
-	type order struct {
-		ID int64 `db:"id"`
-	}
-
-	rows := makeFakeRows([]string{"id"}, []any{int64(7)})
-	got, err := collectOne(
-		context.Background(),
-		fakeQuerier{rows: rows},
-		pgx.RowToStructByNameLax[order],
-		"select",
-	)
-	if err != nil {
-		t.Fatalf("collectOne: %v", err)
-	}
-
-	if got.ID != 7 {
-		t.Fatalf("collectOne ID = %d, want 7", got.ID)
-	}
-
-	if !rows.isClosed {
-		t.Fatal("collectOne did not close rows")
+			assert.Equal(t, 1, native.queryCalls)
+			assert.Same(t, ctx, native.queryCtx)
+			assert.Equal(t, query, native.querySQL)
+			assert.Equal(t, []any{"tenant", true}, native.queryArgs)
+			assert.True(t, rows.isClosed)
+		})
 	}
 }
 
-func TestCollectManyValues(t *testing.T) {
-	rows := makeFakeRows(
-		[]string{"id"},
-		[]any{int64(1)},
-		[]any{int64(2)},
-	)
-	got, err := collectMany(
-		context.Background(),
-		fakeQuerier{rows: rows},
-		pgx.RowTo[int64],
-		"select",
-	)
-	if err != nil {
-		t.Fatalf("collectMany: %v", err)
-	}
+// Scenario Outline: A strict fetch requires exactly one row
+// Given a query successfully opens a result set containing <count> rows
+// When the application requests exactly one row
+// Then it receives <result>
+// And the result set is closed
+func TestTxFetchRowCardinality(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ids     []int64
+		want    warehouse
+		wantErr error
+	}{
+		{name: "empty", wantErr: pgx.ErrNoRows},
+		{name: "one", ids: []int64{7}, want: warehouse{ID: 7, CityEng: "Istanbul"}},
+		{name: "many", ids: []int64{7, 8}, wantErr: pgx.ErrTooManyRows},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := makeWarehouseRows(tc.ids...)
+			got, err := makeTx(&fakeNativeTx{rows: rows}).FetchRow[warehouse](t.Context(), "select")
 
-	if !reflect.DeepEqual(got, []int64{1, 2}) {
-		t.Fatalf("collectMany = %v, want [1 2]", got)
-	}
-}
-
-func TestCollectOneValue(t *testing.T) {
-	rows := makeFakeRows([]string{"count"}, []any{int64(3)})
-	got, err := collectOne(
-		context.Background(),
-		fakeQuerier{rows: rows},
-		pgx.RowTo[int64],
-		"select",
-	)
-	if err != nil {
-		t.Fatalf("collectOne: %v", err)
-	}
-
-	if got != 3 {
-		t.Fatalf("collectOne = %d, want 3", got)
+			require.ErrorIs(t, err, tc.wantErr)
+			if tc.wantErr == pgx.ErrNoRows {
+				assert.ErrorIs(t, err, sql.ErrNoRows)
+			}
+			assert.Equal(t, tc.want, got)
+			assert.True(t, rows.isClosed)
+		})
 	}
 }
 
-func TestCollectOneErrors(t *testing.T) {
-	t.Run("no rows", func(t *testing.T) {
-		_, err := collectOne(
-			context.Background(),
-			fakeQuerier{rows: makeFakeRows([]string{"id"})},
-			pgx.RowTo[int64],
-			"select",
-		)
-		// pgx.ErrNoRows wraps sql.ErrNoRows, so a caller matches whichever
-		// sentinel it already checks for. Both are pinned here: mapping one to
-		// the other would silently take the other away.
-		if !errors.Is(err, sql.ErrNoRows) {
-			t.Fatalf("collectOne error = %v, want sql.ErrNoRows", err)
-		}
-
-		if !errors.Is(err, pgx.ErrNoRows) {
-			t.Fatalf("collectOne error = %v, want pgx.ErrNoRows", err)
-		}
-	})
-
-	t.Run("too many rows", func(t *testing.T) {
-		rows := makeFakeRows(
-			[]string{"id"},
-			[]any{int64(1)},
-			[]any{int64(2)},
-		)
-		_, err := collectOne(
-			context.Background(),
-			fakeQuerier{rows: rows},
-			pgx.RowTo[int64],
-			"select",
-		)
-		if !errors.Is(err, pgx.ErrTooManyRows) {
-			t.Fatalf("collectOne error = %v, want pgx.ErrTooManyRows", err)
-		}
-	})
-}
-
+// Scenario Outline: An immediate query error reaches the caller
+// Given a query immediately returns error E
+// When the application calls <method>
+// Then the application receives <value> and the original error E
 func TestCollectPropagatesQueryError(t *testing.T) {
-	errExpected := errors.New("query failed")
-	got, err := collectMany(
-		context.Background(),
-		fakeQuerier{err: errExpected},
-		pgx.RowTo[int64],
-		"select",
-	)
-	if got != nil || err != errExpected {
-		t.Fatalf("collectMany = %v, %v; want nil and original error", got, err)
-	}
+	cause := errors.New("query failed")
+	tx := makeTx(&fakeNativeTx{queryErr: cause})
+	t.Run("FetchValues", func(t *testing.T) {
+		got, err := tx.FetchValues[int64](t.Context(), "select")
+		require.Same(t, cause, err)
+		assert.Nil(t, got)
+	})
+	t.Run("FetchValue", func(t *testing.T) {
+		got, err := tx.FetchValue[int64](t.Context(), "select")
+		require.Same(t, cause, err)
+		assert.Zero(t, got)
+	})
 }
 
-func TestFetchIntoGrowsAndClosesOnError(t *testing.T) {
-	rows := makeFakeRows([]string{"id"}, []any{int64(1)}, []any{int64(2)})
-	got, err := collectInto(
-		context.Background(),
-		fakeQuerier{rows: rows},
-		make([]int64, 0, 1),
-		pgx.RowTo[int64],
-		"query",
-	)
-	if err != nil || len(got) != 2 || !rows.isClosed {
-		t.Fatalf("got=%v err=%v", got, err)
-	}
-
+func TestFetchIntoClosesOnError(t *testing.T) {
 	bad := makeFakeRows([]string{"id"}, []any{int64(1)}, []any{"invalid"})
 	buffer := make([]int64, 0, 2)
-	got, err = collectInto(
+	got, err := collectInto(
 		context.Background(),
 		fakeQuerier{rows: bad},
 		buffer,
@@ -351,23 +282,26 @@ func makeWarehouseRows(ids ...int64) *fakeRows {
 	return makeFakeRows([]string{"id", "city_eng"}, values...)
 }
 
+// Scenario: A successful query with no rows returns a non-nil empty slice
+// Given a query succeeds and returns no rows
+// When the application reads all values
+// Then the result is a non-nil slice of length zero
+// And there is no error and the result set is closed
 func TestCollectManyEmptyResult(t *testing.T) {
-	rows := makeFakeRows([]string{"id"})
-	got, err := collectMany(
-		context.Background(),
-		fakeQuerier{rows: rows},
-		pgx.RowTo[int64],
-		"select",
-	)
-	if err != nil || got == nil || len(got) != 0 {
-		t.Fatalf("collectMany = %#v, %v; want non-nil empty slice", got, err)
-	}
+	rows := makeWarehouseRows()
+	got, err := makeTx(&fakeNativeTx{rows: rows}).FetchRows[warehouse](t.Context(), "select")
 
-	if !rows.isClosed {
-		t.Fatal("empty rows were not closed")
-	}
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Empty(t, got)
+	assert.True(t, rows.isClosed)
 }
 
+// Scenario Outline: An error after the first row discards the partial list
+// Given the first row has been decoded successfully
+// When error E occurs while <stage>
+// Then the method returns nil and error E
+// And the result set is closed
 func TestCollectManyDiscardsPartialResult(t *testing.T) {
 	for _, stage := range []string{"scan", "iteration"} {
 		t.Run(stage, func(t *testing.T) {
@@ -392,13 +326,10 @@ func TestCollectManyDiscardsPartialResult(t *testing.T) {
 				scan,
 				"select",
 			)
-			if got != nil || err != errExpected {
-				t.Fatalf("collectMany = %v, %v; want nil and original error", got, err)
-			}
-
-			if calls != 2 || !rows.isClosed {
-				t.Fatalf("scan calls = %d, closed = %v", calls, rows.isClosed)
-			}
+			require.Same(t, errExpected, err)
+			assert.Nil(t, got)
+			assert.Equal(t, 2, calls)
+			assert.True(t, rows.isClosed)
 		})
 	}
 }

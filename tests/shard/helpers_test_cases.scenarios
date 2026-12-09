@@ -1,0 +1,21 @@
+Feature: Shard traversal with a limit on concurrent handlers
+
+  Scenario: With a limit of two, the third handler waits for a slot
+    Given the current layout contains shards a, b, c and d
+    When Router.Each runs with a limit of two and the first two handlers wait for permission to proceed
+    Then the third handler waits until one of them finishes
+    When the handlers are allowed to finish
+    Then at most two handlers run concurrently for the rest of the traversal
+
+  Scenario: A successful traversal processes each shard exactly once
+    Given the current layout contains shards a, b, c and d
+    When Router.Each runs with a limit of two and all handlers succeed
+    Then the traversal returns nil
+    And the handler runs exactly once for each of shards a, b, c and d in any order
+
+  Scenario: Traversal waits for the last handler to finish
+    Given a traversal of four shards is running with a limit of two
+    And three handlers have succeeded and the fourth is still running
+    Then Router.Each has not yet returned
+    When the fourth handler succeeds
+    Then Router.Each returns nil

@@ -165,8 +165,8 @@ jobs:
 
       - name: Test restart and recovery
         run: |
-          go test -count=1 -race -tags=integration -timeout=5m -run '^(TestHealthPostgresRestart|TestBreakerPostgresRestart)$' -json . | tee "$RUNNER_TEMP/health-results.jsonl"
-          jq -se 'any(.[]; .Action == "pass" and .Test == "TestHealthPostgresRestart") and any(.[]; .Action == "pass" and .Test == "TestBreakerPostgresRestart")' "$RUNNER_TEMP/health-results.jsonl"
+          go test -count=1 -race -tags=integration -timeout=5m -run '^(TestPingPostgresRestart|TestBreakerPostgresRestart)$' -json . | tee "$RUNNER_TEMP/health-results.jsonl"
+          jq -se 'any(.[]; .Action == "pass" and .Test == "TestPingPostgresRestart") and any(.[]; .Action == "pass" and .Test == "TestBreakerPostgresRestart")' "$RUNNER_TEMP/health-results.jsonl"
 
       - name: Stop disposable cluster
         if: always()

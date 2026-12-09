@@ -14,8 +14,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/uchaloop/pgfx"
+	"github.com/uchaloop/pgfx/pgfxtest"
 	"github.com/uchaloop/pgfx/shard"
-	pgfxtest "github.com/uchaloop/pgfx/test"
 	"go.uber.org/fx"
 )
 
@@ -68,12 +68,23 @@ func TestItemTransaction(t *testing.T) {
 
 func TestItemMigration(t *testing.T) {
 	router, _ := makeFixture(t)
-	if err := router.Update(makeMigrationLayout(t)); err != nil {
-		t.Fatal(err)
+	ctx := t.Context()
+	c := item{ID: 42, Version: 1, Payload: "initial"}
+	neighbor := item{ID: 43, Version: 1, Payload: "neighbor"}
+	for _, row := range []item{c, neighbor} {
+		if _, err := writeItem(ctx, router, row); err != nil {
+			t.Fatal(err)
+		}
+		assertItem(t, router, "a", row)
 	}
 
-	c := item{ID: 42, Version: 1, Payload: "both"}
-	if _, err := writeItem(t.Context(), router, c); err != nil {
+	countBefore, err := router.Shards()[1].Master.FetchValue[int](ctx, "SELECT count(*) FROM items")
+	if err != nil || countBefore != 0 {
+		t.Fatalf("initial rows on b = %d, err = %v", countBefore, err)
+	}
+
+	updateBucket42(t, router, 2, "a>b:42")
+	if _, err := writeItem(ctx, router, c); err != nil {
 		t.Fatal(err)
 	}
 
@@ -122,6 +133,31 @@ func TestItemMigration(t *testing.T) {
 		"a",
 		c,
 	)
+
+	if _, err := router.Shards()[0].Master.Exec(ctx, "ALTER TABLE item_history DROP CONSTRAINT reject_version"); err != nil {
+		t.Fatal(err)
+	}
+	c.Version = 2
+	if _, err := writeItem(ctx, router, c); err != nil {
+		t.Fatal(err)
+	}
+	previous := c
+
+	updateBucket42(t, router, 3, "b:42")
+	c.Version = 3
+	c.Payload = "after cutover"
+	if _, err := writeItem(ctx, router, c); err != nil {
+		t.Fatal(err)
+	}
+	assertRoutedItem(t, router, "b", c)
+	assertItem(t, router, "a", previous)
+
+	neighbor.Version++
+	results, err = writeItem(ctx, router, neighbor)
+	if err != nil || len(results) != 1 || results[0].Shard != "a" {
+		t.Fatalf("neighbor write after cutover: %+v, %v", results, err)
+	}
+	assertRoutedItem(t, router, "a", neighbor)
 }
 
 func TestPartitionPartialSuccess(t *testing.T) {
@@ -271,11 +307,10 @@ func TestShardDockerRecovery(t *testing.T) {
 	}
 
 	router, _ := makeFixture(t)
-	if err := router.Update(makeMigrationLayout(t)); err != nil {
-		t.Fatal(err)
-	}
+	updateBucket42(t, router, 2, "a>b:42")
 
-	items := []item{{ID: 42, Version: 1, Payload: "current"}}
+	stale := item{ID: 42, Version: 1, Payload: "original"}
+	items := []item{stale}
 	if _, err := writeBatch(t.Context(), router, items); err != nil {
 		t.Fatal(err)
 	}
@@ -320,6 +355,7 @@ func TestShardDockerRecovery(t *testing.T) {
 	}
 
 	items[0].Version = 2
+	items[0].Payload = "current"
 	results, err := writeBatch(t.Context(), router, items)
 	if err == nil || !slices.Equal(results[0].Failed, []string{"b"}) || !slices.Equal(results[0].Succeeded, []string{"a"}) {
 		t.Fatalf("outage: %+v, %v", results, err)
@@ -336,6 +372,12 @@ func TestShardDockerRecovery(t *testing.T) {
 		"a",
 		items[0],
 	)
+	neighbor := item{ID: 43, Version: 1, Payload: "available during outage"}
+	if _, err := writeItem(t.Context(), router, neighbor); err != nil {
+		t.Fatal(err)
+	}
+	assertRoutedItem(t, router, "a", neighbor)
+
 	runDocker(t, "start", container)
 	deadline, stop := context.WithTimeout(t.Context(), 15*time.Second)
 	defer stop()
@@ -371,6 +413,13 @@ func TestShardDockerRecovery(t *testing.T) {
 		"b",
 		items[0],
 	)
+
+	if _, err := writeBatch(t.Context(), router, []item{stale}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b"} {
+		assertItem(t, router, name, items[0])
+	}
 }
 
 func makeFixture(t *testing.T) (*shard.Router[int64], *fx.App) {
@@ -469,6 +518,42 @@ func makeMigrationLayout(t *testing.T) *shard.Layout {
 	}
 
 	return result
+}
+
+func updateBucket42(t *testing.T, router *shard.Router[int64], version int64, placement string) {
+	t.Helper()
+
+	cfg := makeTestLayoutConfig(t)
+	cfg.Version = version
+	cfg.Ranges = nil
+	for _, text := range []string{"a:0-41,43-511", placement, "b:512-1023"} {
+		var spec shard.RangeSpec
+		if err := spec.UnmarshalText([]byte(text)); err != nil {
+			t.Fatal(err)
+		}
+		cfg.Ranges = append(cfg.Ranges, spec)
+	}
+	layout, err := shard.MakeLayout(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := router.Update(layout); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertRoutedItem(t *testing.T, router *shard.Router[int64], name string, want item) {
+	t.Helper()
+
+	got, err := router.Read(t.Context(), want.ID, func(ctx context.Context, db *pgfx.DB) (item, error) {
+		if db.Name() != name {
+			t.Errorf("item %d read from %s, want %s", want.ID, db.Name(), name)
+		}
+		return db.FetchRow[item](ctx, "SELECT id, version, payload FROM items WHERE id = $1", want.ID)
+	})
+	if err != nil || got != want {
+		t.Fatalf("routed item = %+v, want %+v, err = %v", got, want, err)
+	}
 }
 
 func assertItem(t *testing.T, router *shard.Router[int64], name string, want item) {

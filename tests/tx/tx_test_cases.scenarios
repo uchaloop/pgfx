@@ -1,0 +1,56 @@
+Feature: Managing nested pgfx transactions
+
+  # TestTxBeginNestedWrapsNativeTransaction
+  Scenario: BeginNested gives the caller control of the child transaction
+    Given the outer transaction can open a child transaction
+    When the application calls BeginNested
+    Then the child transaction is opened exactly once and the returned wrapper wraps that child
+    And neither transaction has been committed or rolled back
+
+  # TestTxBeginNestedReturnsBeginError
+  Scenario: BeginNested returns no transaction on error
+    Given opening a nested transaction returns error E
+    When the application calls BeginNested
+    Then the method returns nil and the original error E
+    And the outer transaction has not ended
+
+  # TestTxTransactionCommitsNestedTransaction; PostgreSQL: TestTransactionValuePostgres
+  Scenario: A successful callback commits only the nested transaction
+    Given an outer transaction is open
+    When Transaction passes the child transaction to the callback and the callback returns nil
+    Then the child transaction commits successfully and the method returns nil
+    And the outer transaction remains open
+
+  # TestTxTransactionRollsBackNestedTransaction
+  Scenario: A callback error rolls back the child transaction
+    Given an outer transaction is open
+    When the Transaction callback returns error E
+    Then the child transaction is rolled back and the method returns E
+    And the outer transaction remains open
+
+  # TestTxTransactionRollsBackAndRepanics
+  Scenario Outline: A panic propagates after rollback
+    Given a nested transaction is open
+    When the callback passed to <method> panics with value P
+    Then the caller observes the original panic value P
+    And the child transaction has already been rolled back and the outer transaction remains open
+
+    Examples:
+      | method           |
+      | Transaction      |
+      | TransactionValue |
+
+  # TestTransactionValue
+  Scenario Outline: TransactionValue returns a value only after the savepoint is released successfully
+    Given the callback returns a pointer to 7 if invoked
+    When the nested operation finishes with <outcome>
+    Then the callback runs <calls> times and the application receives <result>
+    And the outer transaction remains open
+
+    Examples:
+      | outcome                                     | calls | result                              |
+      | successful savepoint release                | 1     | a pointer to 7 and nil              |
+      | begin error                                 | 0     | nil and the begin error             |
+      | callback error                              | 1     | nil and the callback error          |
+      | commit error                                | 1     | nil and the commit error            |
+      | callback error followed by a rollback error | 1     | nil and the original callback error |

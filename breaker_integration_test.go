@@ -63,9 +63,9 @@ func TestBreakerRepeatedStatementTimeoutsIntegration(t *testing.T) {
 }
 
 func isStatementTimeout(err error) bool {
-	var pgErr *pgconn.PgError
+	pgErr, isPgError := errors.AsType[*pgconn.PgError](err)
 
-	return errors.As(err, &pgErr) && pgErr.Code == "57014"
+	return isPgError && pgErr.Code == "57014"
 }
 
 func TestAttemptTransactionCountsOnce(t *testing.T) {

@@ -60,7 +60,7 @@ func walkError(err error, isConnect bool, visit func(errorLeaf)) {
 		visit(errorLeaf{kind: leafDecode})
 
 		return
-	case *healthHookError:
+	case *connectHookError:
 		isConnect = false
 	case *pgconn.ConnectError:
 		isConnect = true

@@ -26,10 +26,10 @@ github.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UV
 github.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
-github.com/uchaloop/secret/v2 v2.0.2 h1:3SqNlD46M0prgAfImWjUA8L0kTNsDGssAaacvVcVk1Y=
-github.com/uchaloop/secret/v2 v2.0.2/go.mod h1:6WSKO6ivz7Fh0nHfVhrkC1JAgCqP8fIU23wxQ5dS6+o=
-github.com/uchaloop/utilfx v0.2.0 h1:BPPVIKvs52t1Bc0Syl+kmclxOyVadw+3fLbzYa493hE=
-github.com/uchaloop/utilfx v0.2.0/go.mod h1:NGIarHYhwzAtxbDGMJEVWNmfFJFomLmuuGbPHDpyuiA=
+github.com/uchaloop/confmaker/v3 v3.0.0 h1:swrpo6YDMjhTCs+gvnIZpyd/zNWCLrseoU5mHN27wXQ=
+github.com/uchaloop/confmaker/v3 v3.0.0/go.mod h1:PW+qIkqmJ6NSC1ehbN0GZQub5cURNscXGFp6bsNznwU=
+github.com/uchaloop/secret/v2 v2.2.0 h1:b4mTO0skew6f9tQ66F9O88av4C9p01CDyfIHGRxnHoA=
+github.com/uchaloop/secret/v2 v2.2.0/go.mod h1:X+8TDiR5C3nUCP9tIWWEIJTA/uUFNwth5Er205VaxGE=
 github.com/uchaloop/validate v0.1.0 h1:lwcnFtHl0Kyviz1vTOTmBWj5Xu5j+NC8yoLUt/eSHY8=
 github.com/uchaloop/validate v0.1.0/go.mod h1:6GbN7UKDj1ascOcC1JpCIMmPXvDC62c8Hm0yT/2Osbk=
 go.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=

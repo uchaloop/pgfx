@@ -1,6 +1,5 @@
 // Package pgfxtest connects integration tests to an existing PostgreSQL server.
 // It does not create databases, isolate tests, run migrations or skip tests.
-// Import it as pgfxtest "github.com/uchaloop/pgfx/test".
 package pgfxtest
 
 import (
@@ -34,18 +33,7 @@ func MakeDB(ctx context.Context, opts ...pgfx.Option) (*pgfx.DB, error) {
 		return nil, err
 	}
 
-	db, err := pgfx.MakeDB(ctx, cfg, opts...)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := db.Ping(ctx); err != nil {
-		db.Close()
-
-		return nil, err
-	}
-
-	return db, nil
+	return pgfx.MakeDB(ctx, cfg, append([]pgfx.Option{pgfx.WithStartupPing()}, opts...)...)
 }
 
 // Config returns the pgfx.Config MakeDB uses, read from the same PGFX_TEST_*

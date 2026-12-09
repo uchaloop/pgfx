@@ -1,0 +1,84 @@
+Feature: Reading query results with typed pgfx methods
+
+  # TestTxFetchLists, TestCollectManyPreservesQueryInputs
+  Scenario Outline: Fetch all rows in the order returned
+    Given a query with two arguments returns two rows
+    When the application calls <method> with the original context, SQL, and arguments
+    Then the transaction receives exactly one query with the same context, SQL, and arguments in the same order
+    And the result contains <values> in the order returned, with no error
+    And the result set is closed
+
+    Examples:
+      | method         | values                                                   |
+      | Tx.FetchRows   | structs with fields populated according to their db tags |
+      | Tx.FetchValues | values from the single column                            |
+
+  # TestCollectManyEmptyResult
+  Scenario: A successful query with no rows returns a non-nil empty slice
+    Given a query succeeds and returns no rows
+    When the application reads all values
+    Then the result is a non-nil slice of length zero
+    And there is no error and the result set is closed
+
+  # TestTxFetchRowCardinality, TestTxFetchValueUsesNativeTransaction
+  Scenario Outline: A strict fetch requires exactly one row
+    Given a query successfully opens a result set containing <count> rows
+    When the application requests exactly one row
+    Then it receives <result>
+    And the result set is closed
+
+    Examples:
+      | count | result                                                                    |
+      | 0     | the zero value and an error matching both pgx.ErrNoRows and sql.ErrNoRows |
+      | 1     | the decoded struct or scalar with no error                                |
+      | 2     | the zero value and pgx.ErrTooManyRows                                     |
+
+  # TestCollectPropagatesQueryError
+  Scenario Outline: An immediate query error reaches the caller
+    Given a query immediately returns error E
+    When the application calls <method>
+    Then the application receives <value> and the original error E
+
+    Examples:
+      | method         | value          |
+      | Tx.FetchValues | nil            |
+      | Tx.FetchValue  | the zero value |
+
+  # TestCollectManyDiscardsPartialResult, TestCollectClosesRowsOnScanError, TestFetchIntoClosesOnError
+  Scenario Outline: An error after the first row discards the partial list
+    Given the first row has been decoded successfully
+    When error E occurs while <stage>
+    Then the method returns nil and error E
+    And the result set is closed
+
+    Examples:
+      | stage                   |
+      | decoding the second row |
+      | finishing row iteration |
+
+  # TestFetchIntoAppendsAndReuses
+  Scenario Outline: Fetching into an existing slice preserves its prefix
+    Given a slice starts with the value 1 and a query returns 2 and 3
+    When the application appends rows to the slice with capacity <capacity>
+    Then the result contains 1, 2, 3 and there is no error
+    And <buffer>
+
+    Examples:
+      | capacity | buffer                                        |
+      | 3        | the original backing array is reused          |
+      | 1        | the result grows beyond the original capacity |
+
+  # TestFetchOptionalRow, TestFetchOptionalRowTerminalError; PostgreSQL: TestFetchOptionalRowPostgres
+  Scenario Outline: An optional fetch distinguishes a missing row from an error
+    Given a query yields <outcome>
+    When the application calls Tx.FetchOptionalRow
+    Then it receives <result>
+    And if the result set was successfully opened, it is closed
+
+    Examples:
+      | outcome                                                       | result                                            |
+      | an empty result set with no error                             | the zero-value struct, false, nil                 |
+      | one row                                                       | the decoded struct, true, nil                     |
+      | two rows                                                      | the zero-value struct, false, pgx.ErrTooManyRows  |
+      | pgx.ErrNoRows during the query or decoding                    | the zero-value struct, false, the original error  |
+      | an iteration error before the first row or after the only row | the zero-value struct, false, the iteration error |
