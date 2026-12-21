@@ -1,0 +1,34 @@
+Feature: Coordinate PostgreSQL availability through confx
+
+  # TestShutdownPools
+  Scenario: Report sustained outages from default and named pools
+    Given an application monitoring a default or named pool
+    When successive connection failures confirm the outage
+    Then Fx receives exit code 1 and Stop preserves the source and cause
+
+  # TestDormantRule
+  Scenario: Rules stay dormant without a coordinator
+    Given a rule without ShutdownModule
+    When Fx starts and stops
+    Then the Ping dependency is never resolved
+
+  # TestConcurrentShutdown
+  Scenario: One blocked pool does not delay the other pool
+    Given an in-flight replica check
+    When the primary confirms an outage
+    Then Fx receives shutdown before the replica is released
+    And Stop preserves the primary failure
+
+  # TestStopDuringPing
+  Scenario: Stop consumers before closing a monitored pool
+    Given an active connection attempt during a check
+    When a consumer releases the attempt during normal shutdown
+    Then the pool is still registered during consumer cleanup
+    And Stop succeeds and removes the pool metadata
+
+  # TestRecovery
+  Scenario: Recovery resets the outage interval
+    Given a transient failure followed by a successful PostgreSQL ping
+    When the pool fails again
+    Then only a second consecutive failure triggers shutdown
+    And Stop returns the renewed outage cause

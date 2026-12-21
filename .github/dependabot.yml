@@ -13,7 +13,9 @@ updates:
         update-types: [minor, patch]
 
   - package-ecosystem: gomod
-    directory: "/"
+    directories:
+      - "/"
+      - "/tests/integration"
     schedule:
       interval: weekly
       day: monday
@@ -21,3 +23,9 @@ updates:
       timezone: Europe/Kaliningrad
     allow:
       - dependency-type: direct
+    ignore:
+      - dependency-name: "github.com/uchaloop/pgfx"
+    groups:
+      go-modules:
+        patterns: ["*"]
+        group-by: dependency-name

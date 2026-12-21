@@ -17,57 +17,66 @@ type Buckets[K any] struct {
 	bucket func(K) int
 }
 
-// Bucket returns the bucket of key.
-func (b Buckets[K]) Bucket(key K) int {
-	return b.bucket(key)
+// BucketRange is an inclusive range of buckets.
+type BucketRange struct {
+	From int
+	To   int
 }
 
-// Count returns the number of buckets.
-func (b Buckets[K]) Count() int {
-	return b.count
+// BucketSet is a normalized set of bucket ranges: sorted, with overlapping and
+// adjacent ranges merged. Its text form is "0-170,512-600,777". The zero value
+// is empty.
+type BucketSet struct {
+	ranges []BucketRange
 }
 
-// ModuloBuckets maps an integer key to key % count, made non-negative for
+// MakeModuloBuckets maps an integer key to key % count, made non-negative for
 // negative keys. It panics if count is below 1 or does not fit K.
-func ModuloBuckets[K ~int | ~int32 | ~int64 | ~uint | ~uint32 | ~uint64](count int) Buckets[K] {
+func MakeModuloBuckets[K ~int | ~int32 | ~int64 | ~uint | ~uint32 | ~uint64](count int) Buckets[K] {
 	n := K(count)
 	if count < 1 || int(n) != count {
 		panic(fmt.Sprintf("invalid bucket count %d", count))
 	}
 
-	return Buckets[K]{count: count, bucket: func(key K) int {
-		r := key % n
-		if r < 0 {
-			r += n
-		}
+	return Buckets[K]{
+		count: count,
+		bucket: func(key K) int {
+			r := key % n
+			if r < 0 {
+				r += n
+			}
 
-		return int(r)
-	}}
+			return int(r)
+		},
+	}
 }
 
-// StringBuckets maps a string key to FNV-1a 64 of its bytes, modulo count.
+// MakeStringBuckets maps a string key to FNV-1a 64 of its bytes, modulo count.
 // The hash is fixed, so buckets stay the same across processes and Go
 // releases. It panics if count is below 1.
-func StringBuckets[K ~string](count int) Buckets[K] {
+func MakeStringBuckets[K ~string](count int) Buckets[K] {
 	if count < 1 {
 		panic(fmt.Sprintf("invalid bucket count %d", count))
 	}
 
-	return Buckets[K]{count: count, bucket: func(key K) int {
-		const (
-			offset = 14695981039346656037
-			prime  = 1099511628211
-		)
+	return Buckets[K]{
+		count: count,
+		bucket: func(key K) int {
+			const (
+				offset = 14695981039346656037
+				prime  = 1099511628211
+			)
 
-		hash := uint64(offset)
+			hash := uint64(offset)
 
-		for i := range len(key) {
-			hash ^= uint64(key[i])
-			hash *= prime
-		}
+			for i := range len(key) {
+				hash ^= uint64(key[i])
+				hash *= prime
+			}
 
-		return int(hash % uint64(count))
-	}}
+			return int(hash % uint64(count))
+		},
+	}
 }
 
 // MakeBuckets wraps an application formula. bucket must return a value in
@@ -82,17 +91,33 @@ func MakeBuckets[K any](count int, bucket func(K) int) Buckets[K] {
 	return Buckets[K]{count: count, bucket: bucket}
 }
 
-// BucketRange is an inclusive range of buckets.
-type BucketRange struct {
-	From int
-	To   int
+func makeBucketSet(ranges []BucketRange) BucketSet {
+	slices.SortFunc(ranges, func(a, b BucketRange) int { return a.From - b.From })
+
+	merged := make([]BucketRange, 0, len(ranges))
+
+	for _, bucketRange := range ranges {
+		last := len(merged) - 1
+		if last >= 0 && bucketRange.From-1 <= merged[last].To {
+			merged[last].To = max(merged[last].To, bucketRange.To)
+
+			continue
+		}
+
+		merged = append(merged, bucketRange)
+	}
+
+	return BucketSet{ranges: merged}
 }
 
-// BucketSet is a normalized set of bucket ranges: sorted, with overlapping and
-// adjacent ranges merged. Its text form is "0-170,512-600,777". The zero value
-// is empty.
-type BucketSet struct {
-	ranges []BucketRange
+// Bucket returns the bucket of key.
+func (b Buckets[K]) Bucket(key K) int {
+	return b.bucket(key)
+}
+
+// Count returns the number of buckets.
+func (b Buckets[K]) Count() int {
+	return b.count
 }
 
 // ParseBucketSet parses comma-separated ranges ("0-170") and single buckets
@@ -196,23 +221,4 @@ func parseBucket(text, item string) (int, error) {
 	}
 
 	return bucket, nil
-}
-
-func makeBucketSet(ranges []BucketRange) BucketSet {
-	slices.SortFunc(ranges, func(a, b BucketRange) int { return a.From - b.From })
-
-	merged := make([]BucketRange, 0, len(ranges))
-
-	for _, bucketRange := range ranges {
-		last := len(merged) - 1
-		if last >= 0 && bucketRange.From <= merged[last].To+1 {
-			merged[last].To = max(merged[last].To, bucketRange.To)
-
-			continue
-		}
-
-		merged = append(merged, bucketRange)
-	}
-
-	return BucketSet{ranges: merged}
 }

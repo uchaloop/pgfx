@@ -1,0 +1,14 @@
+Feature: Page bounds
+
+  # TestMakeBounds, TestMakeBoundsRejectsInput
+  Scenario: Page numbers start at one
+    Given a request for page 3 with a page size of 20
+    When MakeBounds is called
+    Then Limit is 20 and Offset is 40
+    And errors.Is matches ErrBounds if the page number or size is nonpositive or the offset overflows
+
+  # TestBoundsOrderBy
+  Scenario: Validate before rendering
+    Given a fixed or configured order and page bounds
+    When OrderBy validates them
+    Then invalid limits or offsets yield ErrBounds and valid fixed ordering needs no generated expression

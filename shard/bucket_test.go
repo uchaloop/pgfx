@@ -3,101 +3,95 @@ package shard_test
 import (
 	"encoding/json"
 	"math"
+	"strconv"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/uchaloop/pgfx/shard"
 )
 
 func TestModuloBuckets(t *testing.T) {
-	buckets := shard.ModuloBuckets[int64](1024)
+	buckets := shard.MakeModuloBuckets[int64](1024)
 
-	for _, tc := range []struct {
+	tests := []struct {
 		key  int64
 		want int
 	}{
 		{key: 0, want: 0},
 		{key: 1025, want: 1},
 		{key: -1, want: 1023},
-	} {
-		if got := buckets.Bucket(tc.key); got != tc.want {
-			t.Fatalf("Bucket(%d) = %d, want %d", tc.key, got, tc.want)
-		}
+	}
+
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, buckets.Bucket(tt.key))
 	}
 
 	for _, key := range []int64{math.MinInt64, math.MaxInt64} {
-		if got := buckets.Bucket(key); got < 0 || got >= 1024 {
-			t.Fatalf("Bucket(%d) = %d is out of range", key, got)
-		}
+		got := buckets.Bucket(key)
+		assert.GreaterOrEqual(t, got, 0)
+		assert.Less(t, got, 1024)
 	}
 
-	if buckets.Count() != 1024 {
-		t.Fatalf("Count = %d", buckets.Count())
-	}
+	assert.EqualValues(t, 1024, buckets.Count())
 }
 
 func TestModuloBucketsRejectsNarrow(t *testing.T) {
 	defer func() {
-		if recover() == nil {
-			t.Fatal("a count that does not fit int32 was accepted")
-		}
+		assert.NotNil(t, recover())
 	}()
 
-	shard.ModuloBuckets[int32](1 << 40)
+	shard.MakeModuloBuckets[int32](1 << 40)
 }
 
 func TestStringBucketsStable(t *testing.T) {
-	buckets := shard.StringBuckets[string](1024)
+	buckets := shard.MakeStringBuckets[string](1024)
 
-	if got := buckets.Bucket(""); got != 805 {
-		t.Fatalf(`Bucket("") = %d, want 805`, got)
-	}
+	require.EqualValues(t, 805, buckets.Bucket(""))
 
-	if got := buckets.Bucket("tenant-42"); got != 482 {
-		t.Fatalf(`Bucket("tenant-42") = %d, want 482`, got)
-	}
+	assert.EqualValues(t, 482, buckets.Bucket("tenant-42"))
 }
 
 func TestParseBucketSet(t *testing.T) {
 	set, err := shard.ParseBucketSet("512-600, 0-170,171-200,777")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
-	if set.String() != "0-200,512-600,777" {
-		t.Fatalf("String = %q", set.String())
-	}
+	require.Equal(t, "0-200,512-600,777", set.String())
 
-	if !set.Contains(200) || !set.Contains(777) || set.Contains(201) {
-		t.Fatalf("Contains is wrong for %s", set)
-	}
+	require.True(t, set.Contains(200))
+	require.True(t, set.Contains(777))
+	require.False(t, set.Contains(201))
 
 	empty, err := shard.ParseBucketSet("")
-	if err != nil || len(empty.Ranges()) != 0 {
-		t.Fatalf("empty set = %v, %v", empty, err)
-	}
+	require.NoError(t, err)
+	assert.Len(t, empty.Ranges(), 0)
 }
 
 func TestParseBucketSetErrors(t *testing.T) {
 	for _, text := range []string{"5-1", "-3", "a-b", "1-"} {
-		if _, err := shard.ParseBucketSet(text); err == nil {
-			t.Fatalf("%q was accepted", text)
-		}
+		_, err := shard.ParseBucketSet(text)
+		require.Error(t, err)
 	}
 }
 
 func TestBucketSetText(t *testing.T) {
 	set, err := shard.ParseBucketSet("512-600,0-200,777")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	data, err := json.Marshal(struct{ S shard.BucketSet }{S: set})
-	if err != nil || string(data) != `{"S":"0-200,512-600,777"}` {
-		t.Fatalf("Marshal = %s, %v", data, err)
-	}
+	require.NoError(t, err)
+	require.Equal(t, `{"S":"0-200,512-600,777"}`, string(data))
 
 	var decoded struct{ S shard.BucketSet }
-	if err := json.Unmarshal(data, &decoded); err != nil || decoded.S.String() != set.String() {
-		t.Fatalf("Unmarshal = %s, %v", decoded.S, err)
-	}
+
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	assert.Equal(t, set.String(), decoded.S.String())
+}
+
+func TestBucketSetMaxInt(t *testing.T) {
+	set, err := shard.ParseBucketSet("0-" + strconv.Itoa(math.MaxInt) + ",1-2,3-4")
+	require.NoError(t, err)
+	require.Len(t, set.Ranges(), 1)
+	require.True(t, set.Contains(100))
+	assert.True(t, set.Contains(math.MaxInt))
 }

@@ -2,26 +2,31 @@ package shard_test
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/uchaloop/pgfx"
 	"github.com/uchaloop/pgfx/shard"
+	"go.uber.org/fx"
 )
 
-// makeDBs creates lazy, named connections with a breaker that opens on the
-// first failure; nothing listens on their port.
-func makeDBs(t *testing.T, breaker pgfx.BreakerConfig, names ...string) map[string]*pgfx.DB {
+const updateNodes = "a:a;b:b"
+
+var defaultBreaker = pgfx.BreakerConfig{Failures: 1, OpenFor: time.Minute}
+
+func makeDBs(t testing.TB, breaker pgfx.BreakerConfig, names ...string) map[string]*pgxpool.Pool {
 	t.Helper()
 
-	dbs := make(map[string]*pgfx.DB, len(names))
+	dbs := make(map[string]*pgxpool.Pool, len(names))
 
 	for _, name := range names {
-		db, err := pgfx.MakeDB(
-			context.Background(),
+		db := testPool(
+			t,
 			pgfx.Config{
 				Host:     "127.0.0.1:1",
 				Database: "x",
@@ -30,19 +35,14 @@ func makeDBs(t *testing.T, breaker pgfx.BreakerConfig, names ...string) map[stri
 			},
 			pgfx.WithName(name),
 		)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		t.Cleanup(db.Close)
 		dbs[name] = db
 	}
 
 	return dbs
 }
 
-func values(dbs map[string]*pgfx.DB) []*pgfx.DB {
-	list := make([]*pgfx.DB, 0, len(dbs))
+func values(dbs map[string]*pgxpool.Pool) []*pgxpool.Pool {
+	list := make([]*pgxpool.Pool, 0, len(dbs))
 	for _, db := range dbs {
 		list = append(list, db)
 	}
@@ -50,22 +50,17 @@ func values(dbs map[string]*pgfx.DB) []*pgfx.DB {
 	return list
 }
 
-var defaultBreaker = pgfx.BreakerConfig{Failures: 1, OpenFor: time.Minute}
-
-// openBreaker fails one query on db so its breaker opens.
-func openBreaker(t *testing.T, db *pgfx.DB) {
+func openBreaker(t *testing.T, db *pgxpool.Pool) {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	if _, err := db.Exec(ctx, "SELECT 1"); err == nil {
-		t.Fatal("query to an unreachable server succeeded")
-	}
+	_, err := db.Exec(ctx, "SELECT 1")
+	require.Error(t, err)
 
-	if _, _, err := db.Breaker().Attempt(ctx); !errors.Is(err, pgfx.ErrBreakerOpen) {
-		t.Fatalf("breaker did not open: %v", err)
-	}
+	_, _, err = pgfx.BreakerFor(db).Attempt(ctx)
+	require.ErrorIs(t, err, pgfx.ErrBreakerOpen)
 }
 
 func shardNames(targets []shard.Target) []string {
@@ -81,30 +76,23 @@ func TestRoute(t *testing.T) {
 	dbs := makeDBs(t, defaultBreaker, "node1", "node1-replica", "node2", "node3")
 	layout := makeLayout(t, 5, 4, "node1:node1|node1-replica;node2:node2;node3:node3", "node1:0-1;node2>node3:2-3")
 
-	router, err := shard.MakeRouter(shard.ModuloBuckets[int64](4), layout, values(dbs))
-	if err != nil {
-		t.Fatal(err)
-	}
+	router, err := shard.MakeRouter(shard.MakeModuloBuckets[int64](4), layout, values(dbs))
+	require.NoError(t, err)
 
 	active, err := router.Route(5)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
-	if active.Version != 5 || active.Bucket != 1 || !slices.Equal(shardNames(active.Writes), []string{"node1"}) ||
-		!slices.Equal(active.Reads, []*pgfx.DB{dbs["node1"], dbs["node1-replica"]}) {
-		t.Fatalf("active route = %+v", active)
-	}
+	require.EqualValues(t, 5, active.Version)
+	require.EqualValues(t, 1, active.Bucket)
+	require.Equal(t, []string{"node1"}, shardNames(active.Writes))
+	require.True(t, slices.Equal(active.Reads, []*pgxpool.Pool{dbs["node1"], dbs["node1-replica"]}))
 
 	migrating, err := router.Route(2)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
-	if !slices.Equal(shardNames(migrating.Writes), []string{"node2", "node3"}) || migrating.Writes[1].DB != dbs["node3"] ||
-		!slices.Equal(migrating.Reads, []*pgfx.DB{dbs["node2"]}) {
-		t.Fatalf("migrating route = %+v", migrating)
-	}
+	require.Equal(t, []string{"node2", "node3"}, shardNames(migrating.Writes))
+	require.Same(t, dbs["node3"], migrating.Writes[1].DB)
+	assert.True(t, slices.Equal(migrating.Reads, []*pgxpool.Pool{dbs["node2"]}))
 }
 
 func TestRouteBucketOutOfRange(t *testing.T) {
@@ -115,86 +103,104 @@ func TestRouteBucketOutOfRange(t *testing.T) {
 		makeLayout(t, 1, 4, "a:a", "a:0-3"),
 		values(dbs),
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
-	if _, err := router.Route(1); !errors.Is(err, shard.ErrLayout) {
-		t.Fatalf("Route = %v, want ErrLayout", err)
-	}
+	_, err = router.Route(1)
+	require.ErrorIs(t, err, shard.ErrLayout)
+}
+
+func TestMakeRouterRejectsZeroBuckets(t *testing.T) {
+	router, err := shard.MakeRouter(shard.Buckets[int]{}, &shard.Layout{}, nil)
+	require.ErrorIs(t, err, shard.ErrLayout)
+	assert.Nil(t, router)
 }
 
 func TestMakeRouterRejects(t *testing.T) {
 	dbs := makeDBs(t, defaultBreaker, "a", "b")
-	noBreaker := makeDBs(t, pgfx.BreakerConfig{}, "c")
 	unnamed := makeDBs(t, defaultBreaker, "")
 	layout := makeLayout(t, 1, 4, "a:a;b:b", "a:0-1;b:2-3")
 
-	for _, tc := range []struct {
+	tests := []struct {
 		name    string
 		buckets int
 		layout  *shard.Layout
-		dbs     []*pgfx.DB
+		dbs     []*pgxpool.Pool
 	}{
-		{name: "count mismatch", buckets: 8, layout: layout, dbs: values(dbs)},
-		{name: "missing connection", buckets: 4, layout: layout, dbs: []*pgfx.DB{dbs["a"]}},
-		{name: "duplicate name", buckets: 4, layout: layout, dbs: []*pgfx.DB{dbs["a"], dbs["b"], dbs["a"]}},
-		{name: "empty name", buckets: 4, layout: layout, dbs: []*pgfx.DB{dbs["a"], dbs["b"], unnamed[""]}},
-		{name: "no breaker", buckets: 4, layout: makeLayout(t, 1, 4, "c:c", "c:0-3"), dbs: values(noBreaker)},
-		{name: "assembled outside pgfx", buckets: 4, layout: layout, dbs: []*pgfx.DB{dbs["a"], dbs["b"], {}}},
+		{
+			name:    "count mismatch",
+			buckets: 8,
+			layout:  layout,
+			dbs:     values(dbs),
+		},
+		{
+			name:    "missing connection",
+			buckets: 4,
+			layout:  layout,
+			dbs:     []*pgxpool.Pool{dbs["a"]},
+		},
+		{
+			name:    "duplicate name",
+			buckets: 4,
+			layout:  layout,
+			dbs:     []*pgxpool.Pool{dbs["a"], dbs["b"], dbs["a"]},
+		},
+		{
+			name:    "empty name",
+			buckets: 4,
+			layout:  layout,
+			dbs:     []*pgxpool.Pool{dbs["a"], dbs["b"], unnamed[""]},
+		},
+		{
+			name:    "assembled outside pgfx",
+			buckets: 4,
+			layout:  layout,
+			dbs:     []*pgxpool.Pool{dbs["a"], dbs["b"], {}},
+		},
 		{name: "nil layout", buckets: 4, dbs: values(dbs)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := shard.MakeRouter(shard.ModuloBuckets[int64](tc.buckets), tc.layout, tc.dbs); err == nil {
-				t.Fatal("MakeRouter accepted the input")
-			}
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := shard.MakeRouter(shard.MakeModuloBuckets[int64](tt.buckets), tt.layout, tt.dbs)
+			require.Error(t, err)
 		})
 	}
 }
 
-const updateNodes = "a:a;b:b"
-
 func TestRouterUpdate(t *testing.T) {
 	dbs := makeDBs(t, defaultBreaker, "a", "b")
 
-	router, err := shard.MakeRouter(shard.ModuloBuckets[int64](4), makeLayout(t, 1, 4, updateNodes, "a:0-3"), values(dbs))
-	if err != nil {
-		t.Fatal(err)
-	}
+	router, err := shard.MakeRouter(
+		shard.MakeModuloBuckets[int64](4),
+		makeLayout(t, 1, 4, updateNodes, "a:0-3"),
+		values(dbs),
+	)
+	require.NoError(t, err)
 
-	if err := router.Update(makeLayout(t, 2, 4, updateNodes, "b:0-3")); !errors.Is(err, shard.ErrLayout) {
-		t.Fatalf("a direct move was accepted: %v", err)
-	}
+	require.ErrorIs(t, router.Update(makeLayout(t, 2, 4, updateNodes, "b:0-3")), shard.ErrLayout)
 
-	if err := router.Update(makeLayout(t, 2, 4, updateNodes, "a:0-1;a>b:2-3")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, router.Update(makeLayout(t, 2, 4, updateNodes, "a:0-1;a>b:2-3")))
 
 	route, err := router.Route(3)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
-	if router.Version() != 2 || !slices.Equal(shardNames(route.Writes), []string{"a", "b"}) {
-		t.Fatalf("version %d, route %+v", router.Version(), route)
-	}
+	require.EqualValues(t, 2, router.Version())
+	assert.Equal(t, []string{"a", "b"}, shardNames(route.Writes))
 }
 
 func TestRouterUpdateRejectsOlderVersion(t *testing.T) {
 	dbs := makeDBs(t, defaultBreaker, "a", "b")
 
-	router, err := shard.MakeRouter(shard.ModuloBuckets[int64](4), makeLayout(t, 7, 4, updateNodes, "a:0-3"), values(dbs))
-	if err != nil {
-		t.Fatal(err)
-	}
+	router, err := shard.MakeRouter(
+		shard.MakeModuloBuckets[int64](4),
+		makeLayout(t, 7, 4, updateNodes, "a:0-3"),
+		values(dbs),
+	)
+	require.NoError(t, err)
 
-	if err := router.Update(makeLayout(t, 6, 4, updateNodes, "a:0-3")); err == nil {
-		t.Fatal("an older version was accepted")
-	}
+	require.Error(t, router.Update(makeLayout(t, 6, 4, updateNodes, "a:0-3")))
 
-	if router.Version() != 7 {
-		t.Fatalf("Version = %d", router.Version())
-	}
+	assert.EqualValues(t, 7, router.Version())
 }
 
 func TestRouterUpdateConcurrent(t *testing.T) {
@@ -204,22 +210,24 @@ func TestRouterUpdateConcurrent(t *testing.T) {
 	v3 := makeLayout(t, 3, 4, updateNodes, "b:0-3")
 
 	for range 200 {
-		router, err := shard.MakeRouter(shard.ModuloBuckets[int64](4), v1, values(dbs))
-		if err != nil {
-			t.Fatal(err)
-		}
+		router, err := shard.MakeRouter(shard.MakeModuloBuckets[int64](4), v1, values(dbs))
+		require.NoError(t, err)
 
 		var (
 			wg           sync.WaitGroup
 			errV2, errV3 error
 		)
 
-		wg.Go(func() { errV2 = router.Update(v2) })
-		wg.Go(func() { errV3 = router.Update(v3) })
+		wg.Go(func() {
+			errV2 = router.Update(v2)
+		})
+		wg.Go(func() {
+			errV3 = router.Update(v3)
+		})
 		wg.Wait()
 
-		if errV3 == nil && errV2 != nil {
-			t.Fatalf("v3 was applied directly over v1: v2 error %v", errV2)
+		if errV3 == nil {
+			assert.NoError(t, errV2)
 		}
 	}
 }
@@ -233,10 +241,8 @@ func TestRouterUpdateRace(t *testing.T) {
 	}
 	want := map[int64][]string{1: {"a"}, 2: {"a", "b"}, 3: {"b"}}
 
-	router, err := shard.MakeRouter(shard.ModuloBuckets[int64](4), layouts[0], values(dbs))
-	if err != nil {
-		t.Fatal(err)
-	}
+	router, err := shard.MakeRouter(shard.MakeModuloBuckets[int64](4), layouts[0], values(dbs))
+	require.NoError(t, err)
 
 	var wg sync.WaitGroup
 
@@ -253,14 +259,12 @@ func TestRouterUpdateRace(t *testing.T) {
 
 				route, err := router.Route(2)
 				if err != nil {
-					t.Error(err)
+					assert.NoError(t, err)
 
 					return
 				}
 
-				if !slices.Equal(shardNames(route.Writes), want[route.Version]) {
-					t.Errorf("route %v does not match version %d", shardNames(route.Writes), route.Version)
-
+				if !assert.Equal(t, want[route.Version], shardNames(route.Writes)) {
 					return
 				}
 			}
@@ -268,9 +272,7 @@ func TestRouterUpdateRace(t *testing.T) {
 	}
 
 	for _, layout := range layouts[1:] {
-		if err := router.Update(layout); err != nil {
-			t.Error(err)
-		}
+		assert.NoError(t, router.Update(layout))
 	}
 
 	close(done)
@@ -280,47 +282,100 @@ func TestRouterUpdateRace(t *testing.T) {
 func TestTargetAttempt(t *testing.T) {
 	dbs := makeDBs(t, defaultBreaker, "a")
 
-	router, err := shard.MakeRouter(shard.ModuloBuckets[int64](4), makeLayout(t, 1, 4, "a:a", "a:0-3"), values(dbs))
-	if err != nil {
-		t.Fatal(err)
-	}
+	router, err := shard.MakeRouter(shard.MakeModuloBuckets[int64](4), makeLayout(t, 1, 4, "a:a", "a:0-3"), values(dbs))
+	require.NoError(t, err)
 
 	openBreaker(t, dbs["a"])
 
 	route, err := router.Route(1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
-	_, _, err = route.Writes[0].Attempt(context.Background())
-	if !errors.Is(err, shard.ErrShardUnavailable) || !errors.Is(err, pgfx.ErrBreakerOpen) {
-		t.Fatalf("Attempt = %v", err)
-	}
+	_, _, err = route.Writes[0].Attempt(t.Context())
+	require.ErrorIs(t, err, shard.ErrShardUnavailable)
+	assert.ErrorIs(t, err, pgfx.ErrBreakerOpen)
 }
 
 func TestLayoutCopiesConfig(t *testing.T) {
 	dbs := makeDBs(t, defaultBreaker, "m", "r", "x")
 
-	cfg := shard.LayoutConfig{Version: 1, Buckets: 4, Nodes: parseNodes(t, "a:m|r;b:x"), Ranges: parseRanges(t, "a:0-3")}
+	cfg := shard.LayoutConfig{
+		Version: 1,
+		Buckets: 4,
+		Nodes:   parseNodes(t, "a:m|r;b:x"),
+		Ranges:  parseRanges(t, "a:0-3"),
+	}
 
 	layout, err := shard.MakeLayout(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
-	router, err := shard.MakeRouter(shard.ModuloBuckets[int64](4), layout, values(dbs))
-	if err != nil {
-		t.Fatal(err)
-	}
+	router, err := shard.MakeRouter(shard.MakeModuloBuckets[int64](4), layout, values(dbs))
+	require.NoError(t, err)
 
 	cfg.Nodes[0].Replicas[0] = "x"
 
 	route, err := router.Route(1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
-	if len(route.Reads) != 2 || route.Reads[1] != dbs["r"] {
-		t.Fatalf("changing the config after MakeLayout changed routing: reads %v", route.Reads)
-	}
+	require.Len(t, route.Reads, 2)
+	assert.Same(t, dbs["r"], route.Reads[1])
+}
+
+func testPool(t testing.TB, cfg pgfx.Config, opts ...pgfx.Option) *pgxpool.Pool {
+	t.Helper()
+	var pool *pgxpool.Pool
+
+	app := fx.New(
+		fx.NopLogger,
+
+		fx.Supply(
+			cfg,
+		),
+
+		pgfx.Module,
+		pgfx.Options(opts...),
+
+		fx.Populate(
+			&pool,
+		),
+	)
+	require.NoError(t, app.Start(t.Context()))
+	t.Cleanup(func() {
+		assert.NoError(t, app.Stop(context.Background()))
+	})
+
+	return pool
+}
+
+func TestUpdatePreservesPrimary(t *testing.T) {
+	dbs := makeDBs(t, defaultBreaker, "primary", "other")
+	r := makeRouter(t, dbs, makeLayout(t, 1, 4, "a:primary", "a:0-3"))
+	require.ErrorIs(t, r.Update(makeLayout(t, 2, 4, "a:other", "a:0-3")), shard.ErrLayout)
+	require.EqualValues(t, 1, r.Version())
+	require.Same(t, dbs["primary"], r.Shards()[0].Primary)
+	assert.NoError(t, r.Update(makeLayout(t, 2, 4, "a:primary|other", "a:0-3")))
+}
+
+func TestLayoutSnapshotOwnership(t *testing.T) {
+	nodes := parseNodes(t, "b:b|r;a:a")
+	layout, err := shard.MakeLayout(shard.LayoutConfig{
+		Version: 1,
+		Buckets: 1,
+		Nodes:   nodes,
+		Ranges:  parseRanges(t, "b:0"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, "b", nodes[0].Shard)
+	nodes[0].Replicas[0] = "missing"
+	nodes[0].Primary = "missing"
+
+	dbs := makeDBs(t, defaultBreaker, "a", "b", "r")
+	router := makeRouter(t, dbs, layout)
+	err = router.Update(makeLayout(t, 2, 1, "b:b|missing", "b:0"))
+	require.ErrorIs(t, err, shard.ErrLayout)
+	route, err := router.Route(0)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, route.Version)
+	require.Len(t, route.Reads, 2)
+	require.Same(t, dbs["b"], route.Reads[0])
+	require.Same(t, dbs["r"], route.Reads[1])
 }

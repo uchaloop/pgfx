@@ -1,0 +1,79 @@
+Feature: Layout configuration and validation
+
+  # TestNodeSpecText
+  Scenario: Pool names
+    Given a shard with a primary and a replica
+    When its node specification is parsed and serialized
+    Then the shard name and pool order survive the round trip
+
+  # TestRangeSpecText
+  Scenario: Range ownership
+    Given active and migrating ranges
+    When the caller parses their text
+    Then source, optional target and buckets are preserved and malformed ranges fail
+
+  # TestLayoutConfigEnvShape, TestMakeLayout
+  Scenario: Construct a layout
+    Given three shards with active and migrating ranges over 1024 buckets
+    When the layout is built
+    Then it retains its version and bucket count and lists shards in name order
+
+  # TestMakeLayoutRejectsUnnamedNode
+  Scenario: Reject an unnamed node even if it owns no buckets
+    Given a valid shard covering all buckets and an extra node with only a primary name
+    When MakeLayout validates the programmatic configuration
+    Then it returns no layout and an error matching ErrLayout
+
+  # TestMakeLayoutErrors
+  Scenario: Report independent errors together
+    Given a repeated shard, duplicate connection, missing primary, gaps, overlaps and invalid migration targets
+    When MakeLayout validates the configuration
+    Then the error matches ErrLayout and identifies each problem
+
+  # TestLayoutRejectsEmptyReplica
+  Scenario: Empty replica names
+    Given an empty replica at the end or between named replicas
+    When the configuration is validated
+    Then the error matches ErrLayout and identifies the empty replica
+
+  # TestLayoutRejectsEmptySourceBeforeOverlappingRange
+  Scenario: An empty owner cannot be masked
+    Given a range without a source followed by a valid range for the same bucket
+    When the configuration is validated
+    Then ErrLayout identifies the empty source shard
+
+  # TestMakeLayoutRejectsReservedNames
+  Scenario: Reserved separators
+    Given a comma in a shard name
+    When MakeLayout checks the names
+    Then the error identifies the rejected name
+
+  # TestValidateTransition
+  Scenario: Move buckets through migration
+    Given two layouts describing consecutive routing states
+    When ValidateTransition compares them
+    Then a migration may start, finish or roll back while a direct move, changed target or changed bucket count fails
+
+  # TestLayoutConfigValidate
+  Scenario: Consistent validation
+    Given valid and incomplete bucket assignments
+    When Validate and MakeLayout process them
+    Then both accept complete coverage and report the same error for gaps
+
+  # TestLayoutConfigJSONShape
+  Scenario: JSON representation
+    Given a JSON layout with text nodes and ranges
+    When it is decoded and validated
+    Then the resulting layout preserves the declared routing configuration
+
+  # TestLayoutLimitsAndIdentity
+  Scenario: Bound the placement table and preserve shard identity
+    Given the maximum bucket count and layouts with shifted shard IDs
+    When limits and transitions are checked
+    Then oversized inputs and direct reassignment fail while renumbering a retained shard succeeds
+
+  # TestLayoutInvalidCoverage
+  Scenario: Skip unreliable coverage diagnostics
+    Given an unknown source with repeated ranges or several out-of-bounds intervals
+    When MakeLayout validates the declarations
+    Then the error identifies the invalid source or reports the bounds violation once without misleading gaps or overlaps

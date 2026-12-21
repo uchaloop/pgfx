@@ -1,0 +1,63 @@
+Feature: Fx module lifecycle
+
+  # TestModuleRequiresConfig
+  Scenario: Required configuration
+    Given no Config provider
+    When Fx validates Module
+    Then validation fails
+
+  # TestModuleBuildsWithoutPassword
+  Scenario: Passwordless configuration
+    Given a Config without a password
+    When Fx constructs the pool
+    Then the application receives a pool
+
+  # TestMultiplePoolsAreDistinct
+  Scenario: Independent providers
+    Given a default and named pool registrations
+    When Fx resolves the pools
+    Then each registration supplies a distinct pool
+
+  # TestNativeFxIsolation
+  Scenario: Separate application graphs
+    Given two applications share the same module options
+    When both start
+    Then their pools have distinct identities
+
+  # TestStartupPingSetting
+  Scenario: Startup availability policy
+    Given an unreachable database
+    When the app starts with and without startup ping
+    Then only startup ping requires a reachable server
+
+  # TestPoolActivatedWithoutConsumer
+  Scenario: Pool activation
+    Given startup ping is enabled and a connection hook fails
+    When Fx starts without other pool consumers
+    Then startup reports the hook failure
+
+  # TestPoolConsumerOrder
+  Scenario: Stop consumers first
+    Given a pool and a consumer of its lazy monitor
+    When the application stops
+    Then the consumer sees the matching monitor and pool metadata until the pool closes
+
+  # TestPoolOptionsByName
+  Scenario: Ordered options belong to one pool
+    Given default options and a named options provider with a dependency
+    When Fx constructs the default pool and two named pools
+    Then each configured pool applies its own options in order
+    And the other named pool inherits no options
+    And the named provider's backing array remains unchanged
+
+  # TestDuplicatePoolOptions
+  Scenario: Conflicting registrations
+    Given two option slices registered for the same pool
+    When Fx builds the graph
+    Then Fx rejects the duplicate dependency
+
+  # TestPoolOptionsSnapshot
+  Scenario: Reusing a registration across application graphs
+    Given a named registration whose original options are later changed
+    When two applications start concurrently with the same registration
+    Then both use the original options and the registered pool name

@@ -1,0 +1,27 @@
+Feature: PostgreSQL connection fallback
+
+  # TestPoolRequiresStandby
+  Scenario: A primary cannot satisfy a standby requirement
+    Given a primary and a pool requiring a standby
+    When pgx validates the session during a read
+    Then the original primary mismatch is preserved, the breaker opens and the backup pool answers
+
+  # TestPoolConnectHookErrors
+  Scenario: Connection hooks preserve individual causes
+    Given an AfterConnect, ValidateConnect or AfterNetConnect hook returning an error
+    When a read tries the pool with a one-failure breaker
+    Then the connection error retains the hook error
+    And only availability failures cause a retry on the backup pool
+    And a direct or wrapped timeout or a mixed failure can open the breaker without a retry
+
+  # TestPoolTLSRefusal
+  Scenario: Server refuses TLS negotiation
+    Given a connection that refuses the TLS request
+    When pgx returns a connection error
+    Then the breaker opens and the read succeeds on the backup pool
+
+  # TestPoolWrappedReadTimeout
+  Scenario: A connection adapter wraps a socket read timeout
+    Given an established PostgreSQL connection with an expired read deadline
+    When the adapter reports a ping timeout wrapping a plain error or a closed connection
+    Then pgx reports a timeout and the breaker opens without trying the backup pool

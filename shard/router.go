@@ -4,24 +4,31 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/uchaloop/pgfx"
 )
 
-// ErrShardUnavailable reports a shard whose master breaker refuses the
-// operation; the error also matches pgfx.ErrBreakerOpen.
+// ErrShardUnavailable marks a write refused by its primary breaker or a read
+// refused by every breaker before any attempt. The returned error also matches pgfx.ErrBreakerOpen.
 var ErrShardUnavailable = errors.New("shard unavailable")
+
+type resolvedLayout struct {
+	*Layout
+	pools [][]*pgxpool.Pool
+}
 
 // Router routes keys to shards with one immutable layout snapshot per call.
 // It is safe for concurrent use; Update swaps the layout atomically.
 type Router[K any] struct {
 	buckets Buckets[K]
-	dbs     map[string]*pgfx.DB
+	dbs     map[string]*pgxpool.Pool
 
 	mu     sync.Mutex
-	layout atomic.Pointer[Layout]
+	layout atomic.Pointer[resolvedLayout]
 }
 
 // Route is where one key lives in one layout snapshot.
@@ -33,48 +40,57 @@ type Route struct {
 	// Writes are the shards a write goes to: the source, then the target while
 	// the bucket is migrating.
 	Writes []Target
-	// Reads are the source shard's master, then its replicas.
-	Reads []*pgfx.DB
+	// Reads are the source shard's primary, then its replicas.
+	Reads []*pgxpool.Pool
 }
 
-// Target is a shard to write to and its master connection.
+// Target is a shard to write to and its primary connection.
 type Target struct {
 	Shard string
-	DB    *pgfx.DB
+	DB    *pgxpool.Pool
 }
 
 // Shard is one shard of the current layout.
 type Shard struct {
 	Name     string
-	Master   *pgfx.DB
-	Replicas []*pgfx.DB
+	Primary  *pgxpool.Pool
+	Replicas []*pgxpool.Pool
 }
 
-// MakeRouter returns a router over layout. buckets must have the layout's
-// bucket count. dbs are the pgfx connections, matched by Name: every
-// connection the layout references must be present and have a breaker
-// (Config.Breaker), names must be unique and non-empty. Connections the layout
+// MakeRouter returns a router over layout. buckets and layout must have
+// the same positive bucket count. dbs are the pgfx connections, matched by Name: every
+// connection the layout references must be present. Breakers are optional.
+// Names must be unique and non-empty. Connections the layout
 // does not reference yet may be listed for later layouts. MakeRouter changes
 // nothing when it fails.
-func MakeRouter[K any](buckets Buckets[K], layout *Layout, dbs []*pgfx.DB) (*Router[K], error) {
+func MakeRouter[K any](buckets Buckets[K], layout *Layout, dbs []*pgxpool.Pool) (*Router[K], error) {
 	if layout == nil {
 		return nil, fmt.Errorf("%w: nil layout", ErrLayout)
 	}
 
-	if buckets.Count() != layout.Buckets() {
-		return nil, fmt.Errorf("%w: buckets count %d differs from layout count %d", ErrLayout, buckets.Count(), layout.Buckets())
+	if buckets.Count() < 1 {
+		return nil, fmt.Errorf("%w: bucket count must be positive", ErrLayout)
 	}
 
-	byName := make(map[string]*pgfx.DB, len(dbs))
+	if buckets.Count() != layout.Buckets() {
+		return nil, fmt.Errorf(
+			"%w: buckets count %d differs from layout count %d",
+			ErrLayout,
+			buckets.Count(),
+			layout.Buckets(),
+		)
+	}
+
+	byName := make(map[string]*pgxpool.Pool, len(dbs))
 
 	for _, db := range dbs {
 		if db == nil {
 			return nil, errors.New("nil database")
 		}
 
-		name := db.Name()
+		name := pgfx.Name(db)
 		if len(name) == 0 {
-			return nil, errors.New("database has no name: create it with MakeModuleFor or WithName")
+			return nil, errors.New("database has no name: create it with ModuleFor or WithName")
 		}
 
 		if _, isDuplicate := byName[name]; isDuplicate {
@@ -86,18 +102,19 @@ func MakeRouter[K any](buckets Buckets[K], layout *Layout, dbs []*pgfx.DB) (*Rou
 
 	router := &Router[K]{buckets: buckets, dbs: byName}
 
-	if err := router.checkConnections(layout); err != nil {
+	snapshot, err := router.bind(layout)
+	if err != nil {
 		return nil, err
 	}
 
-	router.layout.Store(layout)
+	router.layout.Store(snapshot)
 
 	return router, nil
 }
 
 // Update replaces the layout. The new layout must be a permitted transition
 // from the current one (ValidateTransition), carry a higher Version, and
-// reference only known connections with breakers. Concurrent calls are
+// reference only known connections. Concurrent calls are
 // serialized; Route never waits for Update.
 func (r *Router[K]) Update(layout *Layout) error {
 	r.mu.Lock()
@@ -105,7 +122,7 @@ func (r *Router[K]) Update(layout *Layout) error {
 
 	current := r.layout.Load()
 
-	if err := ValidateTransition(current, layout); err != nil {
+	if err := ValidateTransition(current.Layout, layout); err != nil {
 		return err
 	}
 
@@ -113,11 +130,12 @@ func (r *Router[K]) Update(layout *Layout) error {
 		return fmt.Errorf("%w: version %d is not newer than %d", ErrLayout, layout.Version(), current.Version())
 	}
 
-	if err := r.checkConnections(layout); err != nil {
+	snapshot, err := r.bind(layout)
+	if err != nil {
 		return err
 	}
 
-	r.layout.Store(layout)
+	r.layout.Store(snapshot)
 
 	return nil
 }
@@ -130,25 +148,36 @@ func (r *Router[K]) Version() int64 {
 // Route returns where key lives in the current layout. A bucket outside the
 // layout returns an error matching ErrLayout.
 func (r *Router[K]) Route(key K) (Route, error) {
-	return r.route(r.layout.Load(), key)
+	layout := r.layout.Load()
+	bucket, place, err := r.placement(layout, key)
+	if err != nil {
+		return Route{}, err
+	}
+
+	return Route{
+		Version: layout.Version(),
+		Bucket:  bucket,
+		Writes:  layout.writes(place),
+		Reads:   slices.Clone(layout.pools[place.source]),
+	}, nil
 }
 
 // Shards returns the shards of the current layout, sorted by name.
 func (r *Router[K]) Shards() []Shard {
 	layout := r.layout.Load()
-	shards := make([]Shard, 0, len(layout.shards))
+	shards := make([]Shard, 0, len(layout.nodes))
 
-	for _, name := range layout.shards {
-		shards = append(shards, r.shard(layout, name))
+	for i := range layout.nodes {
+		shards = append(shards, layout.shard(i))
 	}
 
 	return shards
 }
 
-// Attempt asks the target's master breaker for a permit; see pgfx.Breaker.
+// Attempt asks the target's primary breaker for a permit; see pgfx.Breaker.
 // A refusal matches both ErrShardUnavailable and pgfx.ErrBreakerOpen.
 func (t Target) Attempt(ctx context.Context) (context.Context, *pgfx.Attempt, error) {
-	ctx, attempt, err := t.DB.Breaker().Attempt(ctx)
+	ctx, attempt, err := pgfx.BreakerFor(t.DB).Attempt(ctx)
 	if err != nil {
 		return ctx, nil, fmt.Errorf("%w: %s: %w", ErrShardUnavailable, t.Shard, err)
 	}
@@ -156,60 +185,47 @@ func (t Target) Attempt(ctx context.Context) (context.Context, *pgfx.Attempt, er
 	return ctx, attempt, nil
 }
 
-func (r *Router[K]) route(layout *Layout, key K) (Route, error) {
-	bucket, place, err := r.placement(layout, key)
-	if err != nil {
-		return Route{}, err
+func (l *resolvedLayout) writes(place bucketPlacement) []Target {
+	source := Target{Shard: l.nodes[place.source-1].Shard, DB: l.pools[place.source][0]}
+	if place.target == 0 {
+		return []Target{source}
 	}
 
-	source := r.shard(layout, place.source)
-
-	route := Route{
-		Version: layout.Version(),
-		Bucket:  bucket,
-		Writes:  []Target{{Shard: source.Name, DB: source.Master}},
-		Reads:   append([]*pgfx.DB{source.Master}, source.Replicas...),
+	return []Target{
+		source,
+		{Shard: l.nodes[place.target-1].Shard, DB: l.pools[place.target][0]},
 	}
-
-	if len(place.target) != 0 {
-		route.Writes = append(route.Writes, Target{Shard: place.target, DB: r.dbs[layout.nodes[place.target].Master]})
-	}
-
-	return route, nil
 }
 
-// placement returns the key's bucket and where it lives in layout.
-func (r *Router[K]) placement(layout *Layout, key K) (int, placement, error) {
+func (r *Router[K]) placement(layout *resolvedLayout, key K) (int, bucketPlacement, error) {
 	bucket := r.buckets.Bucket(key)
 	if bucket < 0 || bucket >= layout.Buckets() {
-		return 0, placement{}, fmt.Errorf("%w: bucket %d is outside 0-%d", ErrLayout, bucket, layout.Buckets()-1)
+		return 0, bucketPlacement{}, fmt.Errorf("%w: bucket %d is outside 0-%d", ErrLayout, bucket, layout.Buckets()-1)
 	}
 
 	return bucket, layout.placements[bucket], nil
 }
 
-func (r *Router[K]) shard(layout *Layout, name string) Shard {
-	node := layout.nodes[name]
-	replicas := make([]*pgfx.DB, len(node.Replicas))
+func (l *resolvedLayout) shard(i int) Shard {
+	pools := l.pools[i+1]
 
-	for i, replica := range node.Replicas {
-		replicas[i] = r.dbs[replica]
-	}
-
-	return Shard{Name: name, Master: r.dbs[node.Master], Replicas: replicas}
+	return Shard{Name: l.nodes[i].Shard, Primary: pools[0], Replicas: slices.Clone(pools[1:])}
 }
 
-func (r *Router[K]) checkConnections(layout *Layout) error {
-	for _, name := range layout.connections() {
-		db, isKnown := r.dbs[name]
-		if !isKnown {
-			return fmt.Errorf("%w: connection %s is not among the router's databases", ErrLayout, name)
+func (r *Router[K]) bind(layout *Layout) (*resolvedLayout, error) {
+	pools := make([][]*pgxpool.Pool, len(layout.nodes)+1)
+	for i, node := range layout.nodes {
+		names := slices.Concat([]string{node.Primary}, node.Replicas)
+		reads := make([]*pgxpool.Pool, len(names))
+		for j, name := range names {
+			db, ok := r.dbs[name]
+			if !ok {
+				return nil, fmt.Errorf("%w: connection %s is not among the router's databases", ErrLayout, name)
+			}
+			reads[j] = db
 		}
-
-		if db.Breaker() == nil {
-			return fmt.Errorf("connection %s has no breaker: set Config.Breaker", name)
-		}
+		pools[i+1] = reads
 	}
 
-	return nil
+	return &resolvedLayout{Layout: layout, pools: pools}, nil
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/fx"
 )
 
@@ -21,15 +22,17 @@ func TestFxAfterConnectTypes(t *testing.T) {
 
 	cfg := makeIntegrationConfig(t, time.Second)
 	cfg.Pool.MaxConns = 2
-	admin, err := MakeDB(ctx, cfg)
+	admin, err := openTestPool(t, ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	defer admin.Close()
 
 	if _, err := admin.Exec(ctx, "CREATE TYPE public.pgfx_fx_status AS ENUM ('new', 'paid')"); err != nil {
 		t.Fatal(err)
 	}
+
 	defer func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cleanupCancel()
@@ -40,41 +43,69 @@ func TestFxAfterConnectTypes(t *testing.T) {
 	}()
 
 	register := func(label string) Option {
-		return WithAfterConnect(func(ctx context.Context, conn *pgx.Conn) error {
-			for _, name := range []string{"public.pgfx_fx_status", "public._pgfx_fx_status"} {
-				typ, err := conn.LoadType(ctx, name)
-				if err != nil {
+		return WithPoolConfig(func(poolCfg *pgxpool.Config) {
+			poolCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+				for _, name := range []string{"public.pgfx_fx_status", "public._pgfx_fx_status"} {
+					typ, err := conn.LoadType(ctx, name)
+					if err != nil {
+						return err
+					}
+
+					conn.TypeMap().RegisterType(typ)
+				}
+
+				if _, err := conn.Exec(ctx, "SELECT set_config('application_name', $1, FALSE)", label); err != nil {
 					return err
 				}
 
-				conn.TypeMap().RegisterType(typ)
+				return nil
 			}
-
-			_, err := conn.Exec(ctx, "SELECT set_config('application_name', $1, false)", label)
-
-			return err
 		})
 	}
-	var primary, replica *DB
+	var primary, replica *pgxpool.Pool
+
 	opts := []Option{register("primary")}
-	primaryModule := MakeModule(opts...)
-	opts[0] = WithAfterConnect(func(context.Context, *pgx.Conn) error {
-		return errors.New("caller mutated options")
+	primaryOptions := Options(opts...)
+	opts[0] = WithPoolConfig(func(poolCfg *pgxpool.Config) {
+		poolCfg.AfterConnect = func(context.Context, *pgx.Conn) error {
+			return errors.New("caller mutated options")
+		}
 	})
-	app := fx.New(
+	options := fx.Options(
 		fx.NopLogger,
-		fx.Supply(cfg),
-		fx.Supply(fx.Annotate(cfg, fx.ResultTags(`name:"replica"`))),
-		primaryModule,
-		MakeModuleFor("replica", register("replica")),
-		fx.Invoke(fx.Annotate(
-			func(p, r *DB) { primary, replica = p, r },
-			fx.ParamTags(``, `name:"replica"`),
-		)),
+
+		fx.Supply(
+			cfg,
+		),
+		fx.Supply(
+			fx.Annotate(
+				cfg,
+				fx.ResultTags(`name:"replica"`),
+			),
+		),
+		Module,
+		primaryOptions,
+
+		ModuleFor("replica"),
+		OptionsFor("replica", register("replica")),
+
+		fx.Invoke(
+			fx.Annotate(
+				func(p, r *pgxpool.Pool) {
+					primary, replica = p, r
+				},
+				fx.ParamTags(``, `name:"replica"`),
+			),
+		),
 	)
-	if err := app.Start(ctx); err != nil {
+	app := fx.New(
+		options,
+	)
+	err = app.Start(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
+
 	defer func() {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stopCancel()
@@ -84,15 +115,17 @@ func TestFxAfterConnectTypes(t *testing.T) {
 		}
 	}()
 
-	for _, item := range []struct {
+	tests := []struct {
 		name       string
-		connection *DB
+		connection *pgxpool.Pool
 	}{
 		{name: "primary", connection: primary},
 		{name: "replica", connection: replica},
-	} {
-		t.Run(item.name, func(t *testing.T) {
-			db := item.connection
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := tt.connection
 
 			for generation := range 2 {
 				t.Run(fmt.Sprintf("generation_%d", generation), func(t *testing.T) {
@@ -101,14 +134,20 @@ func TestFxAfterConnectTypes(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
+
 						defer conn.Release()
 
-						if _, isOK := conn.Conn().TypeMap().TypeForName("public.pgfx_fx_status"); !isOK {
+						if _, ok := conn.Conn().TypeMap().TypeForName("public.pgfx_fx_status"); !ok {
 							t.Fatal("enum not registered")
 						}
 
 						var got []string
-						err = conn.QueryRow(ctx, "SELECT $1::public.pgfx_fx_status[]", []string{"new", "paid"}).Scan(&got)
+
+						err = conn.QueryRow(
+							ctx,
+							"SELECT $1::public.pgfx_fx_status[]",
+							[]string{"new", "paid"},
+						).Scan(&got)
 						if err != nil || !slices.Equal(got, []string{"new", "paid"}) {
 							t.Fatalf("enum array: %v, %v", got, err)
 						}
@@ -119,7 +158,7 @@ func TestFxAfterConnectTypes(t *testing.T) {
 							t.Fatal(err)
 						}
 
-						if name != item.name {
+						if name != tt.name {
 							t.Fatalf("hook leaked across pools: %q", name)
 						}
 					}
@@ -132,45 +171,62 @@ func TestFxAfterConnectTypes(t *testing.T) {
 
 func TestFxAfterConnectFailure(t *testing.T) {
 	cfg := makeIntegrationConfig(t, time.Second)
+	cfg.IsStartupPingEnabled = true
 	cfg.Pool.MaxConns = 1
 
 	for _, name := range []string{"", "replica"} {
 		t.Run(name, func(t *testing.T) {
 			errExpected := errors.New("type registration failed")
-			var connection *DB
-			hook := WithAfterConnect(func(context.Context, *pgx.Conn) error { return errExpected })
-			module := MakeModule(hook, WithStartupPing())
-			supply := fx.Supply(cfg)
-			invoke := fx.Populate(&connection)
+			var connection *pgxpool.Pool
+
+			hook := WithPoolConfig(func(poolCfg *pgxpool.Config) {
+				poolCfg.AfterConnect = func(context.Context, *pgx.Conn) error { return errExpected }
+			})
+			supply := fx.Supply(
+				cfg,
+			)
+			invoke := fx.Populate(
+				&connection,
+			)
 			if len(name) != 0 {
-				module = MakeModuleFor(name, hook, WithStartupPing())
-				supply = fx.Supply(fx.Annotate(cfg, fx.ResultTags(`name:"replica"`)))
-				invoke = fx.Invoke(fx.Annotate(
-					func(c *DB) { connection = c },
-					fx.ParamTags(`name:"replica"`),
-				))
+				supply = fx.Supply(
+					fx.Annotate(
+						cfg,
+						fx.ResultTags(`name:"replica"`),
+					),
+				)
+				invoke = fx.Invoke(
+					fx.Annotate(
+						func(c *pgxpool.Pool) {
+							connection = c
+						},
+						fx.ParamTags(`name:"replica"`),
+					),
+				)
 			}
 
-			app := fx.New(
+			options := fx.Options(
 				fx.NopLogger,
+
 				supply,
-				module,
+				ModuleFor(name),
+				OptionsFor(name, hook),
 				invoke,
 			)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 
-			if err := app.Start(ctx); !errors.Is(err, errExpected) {
+			testApp := fx.New(
+				options,
+			)
+			if err := testApp.Start(ctx); !errors.Is(err, errExpected) {
 				t.Fatalf("Start: %v, want hook error", err)
 			}
 
-			if connection.Pool != nil {
-				t.Fatal("pool published before successful start")
+			if connection == nil || connection.Ping(t.Context()) == nil {
+				t.Fatal("expected closed pool after failed startup")
 			}
 
-			if err := app.Stop(ctx); err != nil {
-				t.Fatal(err)
-			}
 		})
 	}
 }
@@ -178,25 +234,40 @@ func TestFxAfterConnectFailure(t *testing.T) {
 func TestFxAfterConnectCancellation(t *testing.T) {
 	entered := make(chan struct{}, 1)
 	finished := make(chan struct{}, 1)
-	var connection *DB
-	cfg := makeIntegrationConfig(t, 100*time.Millisecond)
-	cfg.Pool.MaxConns = 1
-	app := fx.New(
-		fx.NopLogger,
-		fx.Supply(cfg),
-		MakeModule(WithStartupPing(), WithAfterConnect(func(ctx context.Context, _ *pgx.Conn) error {
-			entered <- struct{}{}
-			<-ctx.Done()
-			finished <- struct{}{}
+	var connection *pgxpool.Pool
 
-			return ctx.Err()
+	cfg := makeIntegrationConfig(t, 100*time.Millisecond)
+	cfg.IsStartupPingEnabled = true
+	cfg.Pool.MaxConns = 1
+	options := fx.Options(
+		fx.NopLogger,
+
+		fx.Supply(
+			cfg,
+		),
+
+		Module,
+		Options(WithPoolConfig(func(poolCfg *pgxpool.Config) {
+			poolCfg.AfterConnect = func(ctx context.Context, _ *pgx.Conn) error {
+				entered <- struct{}{}
+				<-ctx.Done()
+				finished <- struct{}{}
+
+				return ctx.Err()
+			}
 		})),
-		fx.Populate(&connection),
+
+		fx.Populate(
+			&connection,
+		),
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	if err := app.Start(ctx); !errors.Is(err, context.DeadlineExceeded) {
+	testApp := fx.New(
+		options,
+	)
+	if err := testApp.Start(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Start: %v, want deadline", err)
 	}
 
@@ -212,41 +283,61 @@ func TestFxAfterConnectCancellation(t *testing.T) {
 		t.Fatal("hook did not stop after startup cancellation")
 	}
 
-	if connection.Pool != nil {
-		t.Fatal("pool published before successful start")
+	if connection == nil || connection.Ping(t.Context()) == nil {
+		t.Fatal("expected closed pool after failed startup")
 	}
 
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Second)
-	defer stopCancel()
-
-	if err := app.Stop(stopCtx); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestFxOptionsOverrideInjectedDefaults(t *testing.T) {
-	var injected, explicit atomic.Int64
-	var connection *DB
-	app := fx.New(
+	var (
+		injected, explicit atomic.Int64
+		connection         *pgxpool.Pool
+	)
+
+	options := fx.Options(
 		fx.NopLogger,
-		fx.Supply(makeIntegrationConfig(t, time.Second)),
-		fx.Supply(QueryMetricFunc(func(QueryMetric) { injected.Add(1) })),
-		MakeModule(
-			WithQueryMetrics(func(QueryMetric) { explicit.Add(1) }),
-			WithAfterConnect(func(context.Context, *pgx.Conn) error {
-				return errors.New("replaced hook must not run")
+
+		fx.Supply(
+			makeIntegrationConfig(t, time.Second),
+		),
+		fx.Supply(
+			QueryMetricFunc(func(QueryMetric) {
+				injected.Add(1)
 			}),
-			WithAfterConnect(nil),
+		),
+
+		Module,
+		Options(
+			WithQueryMetrics(func(QueryMetric) {
+				explicit.Add(1)
+			}),
+			WithPoolConfig(func(poolCfg *pgxpool.Config) {
+				poolCfg.AfterConnect = func(context.Context, *pgx.Conn) error {
+					return errors.New("replaced hook must not run")
+				}
+			}),
+			WithPoolConfig(func(poolCfg *pgxpool.Config) {
+				poolCfg.AfterConnect = nil
+			}),
 			nil,
 		),
-		fx.Populate(&connection),
+
+		fx.Populate(
+			&connection,
+		),
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := app.Start(ctx); err != nil {
+	app := fx.New(
+		options,
+	)
+	err := app.Start(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
+
 	defer func() {
 		if err := app.Stop(ctx); err != nil {
 			t.Error(err)

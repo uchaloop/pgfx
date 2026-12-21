@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/uchaloop/pgfx"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/uchaloop/pgfx/pgfxtest"
 )
 
-func makeIntegrationDB(t *testing.T, timeout time.Duration) (context.Context, *pgfx.DB, func()) {
+func makeIntegrationDB(t *testing.T, timeout time.Duration) (context.Context, *pgxpool.Pool, func()) {
 	t.Helper()
 
 	if len(os.Getenv("PGFX_TEST_HOST")) == 0 {
@@ -20,14 +20,6 @@ func makeIntegrationDB(t *testing.T, timeout time.Duration) (context.Context, *p
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	db, err := pgfxtest.MakeDB(ctx)
-	if err != nil {
-		cancel()
-		t.Fatal(err)
-	}
 
-	return ctx, db, func() {
-		db.Close()
-		cancel()
-	}
+	return ctx, pgfxtest.Pool(t), cancel
 }

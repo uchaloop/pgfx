@@ -1,0 +1,21 @@
+Feature: PostgreSQL pagination
+
+  # TestFetchPageIntegration, TestOrderIntegration, TestTxFetchPageIntegration
+  Scenario: Public entry points query the selected pool or transaction
+    Given PostgreSQL contains rows matching a query with a deterministic sort order
+    When the caller reads a page through pgfx.FetchPage with a pool
+    Then List and Total match the query results
+    When the caller inserts a matching row in an open transaction and calls pgfx.FetchPage with the transaction
+    Then the result includes the transaction's uncommitted row
+
+  # TestPaginationParameters
+  Scenario: Preserve typed filters and skip unrelated count columns
+    Given all five pgx execution modes
+    When a filter has an option type or a count lookup encounters NULL
+    Then filters remain values and only NULL in the count fails the lookup
+
+  # TestPageFallbackDuringCount
+  Scenario: Restart pagination after losing the connection during the count
+    Given a page beyond the end of the result
+    When the server terminates the first connection during the count lookup
+    Then the next pool uses the original bounds and returns the correct count

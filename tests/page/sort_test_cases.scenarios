@@ -1,0 +1,67 @@
+Feature: Stable SQL ordering
+
+  # TestBoundsOrderBy, TestOrderSpec, TestOrderInvalidConfiguration
+  Scenario: Order snapshots trusted expressions at setup
+    Given name maps to u.name and the unique tie column is u.id
+    When the original map changes after WithTie
+    Then the prepared descending order remains u.name DESC, u.id DESC
+    And a different case or an unparsed sort string returns ErrSort
+    And a blank column or tie expression causes a setup panic
+
+  # TestOrderBy, TestOrderByRejectsKeys, TestOrderByRequiresTie
+  Scenario: OrderBy preserves the order of multiple explicit keys
+    Given two allowed keys and a unique tie-breaker column
+    When OrderBy builds the sort order using both keys
+    Then the expressions follow the requested order and a missing tie-breaker is appended in the direction of the last key
+    And a tie-breaker already in the list is not appended again
+    And repeated keys keep their requested directions
+    And an unknown key returns ErrSort and an empty tie-breaker returns an error
+
+  # TestOrderByNamedKey
+  Scenario: Domain keys
+    Given a named key type mapped to a column
+    When OrderBy resolves an allowed key
+    Then the SQL uses the configured expression
+
+  # TestSpecMany
+  Scenario: Map domain terms in priority order
+    Given a frozen mapping for a and b with p.id as the tie column
+    When the caller requests a ascending and b descending
+    Then the order is p.a ASC, p.b DESC, p.id DESC even after the map changes
+
+  # TestSpecMany
+  Scenario: Repeated and unknown terms
+    Given a mapping for a and b
+    When the caller supplies repeated keys or an unknown key
+    Then repeated terms keep their directions and an unknown term yields ErrSort
+
+  # TestMakeMappedOrderInvalidConfig
+  Scenario: Reject invalid sort configuration at construction
+    Given a nil mapper, a blank tie column or an empty field map
+    When the application calls MakeMappedOrder
+    Then construction panics before any request is processed
+
+  # TestZeroOrder
+  Scenario: Resolve an uninitialized order without panicking
+    Given zero values of Order and MappedOrder
+    When the caller supplies zero, one or several criteria
+    Then valid bounds yield ErrSort and invalid bounds take precedence
+
+  # TestMappedOrderCalls
+  Scenario: Map each term once in input order
+    Given empty, single, repeated or unknown terms
+    When SpecMany processes the request
+    Then the mapper sees each term once, including terms after an unknown key
+    And an empty list selects the ascending tie column
+
+  # TestOrderFirstInvalidKey
+  Scenario: Report the first invalid key in a direct SQL request
+    Given a blank expression followed by an unknown key
+    When Sortable.OrderBy resolves the list
+    Then the error identifies the first invalid key and matches ErrSort
+
+  # TestConcurrentOrder
+  Scenario: Share frozen orders between requests
+    Given prepared orders with a long expression and a cleared source map
+    When concurrent callers request five keys through both APIs
+    Then every result contains the full expressions, repeated keys and the descending tie

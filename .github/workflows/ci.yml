@@ -51,7 +51,7 @@ jobs:
           DEPENDABOT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]' }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          for file in go.mod; do
+          for file in go.mod tests/integration/go.mod; do
             module=$(go mod edit -json "$file")
             if jq -e 'has("Toolchain")' <<< "$module" >/dev/null; then
               echo "::error file=$file::Remove the toolchain directive from this library module."
@@ -88,8 +88,36 @@ jobs:
           staticcheck ./...
           staticcheck -tags=integration ./...
 
+      - name: Check unit test scenarios
+        run: go run ./scripts/check-scenarios.go
+
       - name: Test
         run: go test -count=1 -race -cover -timeout=3m ./...
+
+  minimum-go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: go.sum
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Compile integration tests
+        run: go test -run '^$' -tags=integration ./...
+
+      - name: Test
+        run: go test -count=1 -race -timeout=3m ./...
 
   postgres:
     runs-on: ubuntu-latest
@@ -157,10 +185,19 @@ jobs:
             "github.com/uchaloop/pgfx" as $root |
             [
               [$root, "TestDocumentationExamples"],
+              [$root, "TestDocumentationExamples/cursor"],
+              [$root, "TestFetchCursorCompositeKey"],
+              [$root, "TestFetchCursorLookahead"],
+              [$root, "TestFetchCursorWithFallbackIntegration"],
+              [$root, "TestPageFallbackDuringCount"],
+              [$root, "TestBatchTransactionPostgres"],
+              [$root, "TestPoolConnectHookErrors"],
+              [$root, "TestPoolWrappedReadTimeout"],
               [$root, "TestBreakerNetworkTimeoutIntegration"],
               [$root, "TestPingPoolRecovery"],
               [$root + "/shard", "TestRouterTwoInstancesIntegration"],
-              [$root + "/shard", "TestWriteConvergesWithVersion"]
+              [$root + "/shard", "TestWriteConvergesWithVersion"],
+              [$root + "/shard", "TestPartitionPartialSuccess"]
             ] as $required |
             [.[] | select(.Action == "pass") | [.Package, .Test]] as $passed |
             ($required - $passed) as $missing |
@@ -169,32 +206,66 @@ jobs:
             end
           ' "$RUNNER_TEMP/postgres.jsonl"
 
-      - name: Sharding examples and Docker recovery
-        env:
-          PGFX_TEST_HOST: localhost:5432
-          PGFX_TEST_HOST_B: localhost:5433
-          PGFX_TEST_DATABASE: pgfx_test
-          PGFX_TEST_USER: postgres
-          PGFX_TEST_PASSWORD: postgres
-          PGFX_SHARD_DOCKER_CONTAINER: ${{ job.services.postgres_b.id }}
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: tests/integration
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: |
+            go.sum
+            tests/integration/go.sum
+
+      - name: Check module files
+        run: go mod tidy -diff
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Install Staticcheck
+        run: go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+
+      - name: Staticcheck
+        run: staticcheck ./...
+
+      - name: Check integration test scenarios
+        run: go run ../../scripts/check-scenarios.go -integration
+
+      - name: Configuration, shutdown, README and shard integration tests
+        timeout-minutes: 8
         run: |
-          go test -count=1 -race -timeout=2m -tags=integration -json ./examples/sharding | tee "$RUNNER_TEMP/shard-example-results.jsonl"
+          go test -count=1 -race -timeout=5m -json ./... | tee "$RUNNER_TEMP/integration.jsonl"
           jq -se '
-            "github.com/uchaloop/pgfx/examples/sharding" as $root |
+            "github.com/uchaloop/pgfx/tests/integration" as $root |
             [
-              [$root, "TestItemTransaction"],
-              [$root, "TestItemMigration"],
-              [$root, "TestPartitionPartialSuccess"],
-              [$root, "TestFxShards"],
-              [$root, "TestShardDockerRecovery"]
+              [$root + "/confmaker", "TestConfigLoadEnv"],
+              [$root + "/confmaker", "TestConfigNamedEnv"],
+              [$root + "/confmaker", "TestLayoutConfigLoadJSONFromEnv"],
+              [$root + "/confx", "TestShutdownPools"],
+              [$root + "/confx", "TestDormantRule"],
+              [$root + "/confx", "TestConcurrentShutdown"],
+              [$root + "/confx", "TestStopDuringPing"],
+              [$root + "/confx", "TestRecovery"],
+              [$root + "/readme", "TestReadmeExamples"],
+              [$root + "/readme", "TestReadmeLinks"],
+              [$root + "/shard", "TestMigration"],
+              [$root + "/shard", "TestShardDockerRecovery"],
+              [$root + "/shard", "TestPhysicalReplica"]
             ] as $required |
             [.[] | select(.Action == "pass") | [.Package, .Test]] as $passed |
             ($required - $passed) as $missing |
             if ($missing | length) == 0 then true
             else error("Missing successful tests: \($missing)")
             end
-          ' "$RUNNER_TEMP/shard-example-results.jsonl"
-          go run ./examples/sharding
+          ' "$RUNNER_TEMP/integration.jsonl"
 
   health-restart:
     runs-on: ubuntu-24.04
@@ -248,12 +319,13 @@ jobs:
 
       - name: Test restart and recovery
         run: |
-          go test -count=1 -race -tags=integration -timeout=5m -run '^(TestPingPostgresRestart|TestBreakerPostgresRestart)$' -json . | tee "$RUNNER_TEMP/health-results.jsonl"
+          go test -count=1 -race -tags=integration -timeout=5m -run '^(TestPingPostgresRestart|TestBreakerPostgresRestart|TestTLSHostFallbackIntegration)$' -json . | tee "$RUNNER_TEMP/health-results.jsonl"
           jq -se '
             "github.com/uchaloop/pgfx" as $root |
             [
               [$root, "TestPingPostgresRestart"],
-              [$root, "TestBreakerPostgresRestart"]
+              [$root, "TestBreakerPostgresRestart"],
+              [$root, "TestTLSHostFallbackIntegration"]
             ] as $required |
             [.[] | select(.Action == "pass") | [.Package, .Test]] as $passed |
             ($required - $passed) as $missing |

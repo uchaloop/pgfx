@@ -1,0 +1,43 @@
+Feature: Bucket assignment and ranges
+
+  # TestBucketSetMaxInt
+  Scenario: An inclusive range ending at the maximum integer absorbs smaller ranges
+    Given a range from zero to the maximum integer and overlapping subranges
+    When the ranges are normalized
+    Then one range remains and both interior and endpoint buckets are present
+
+  # TestModuloBuckets
+  Scenario: Signed keys
+    Given a positive bucket count and keys including negative integers
+    When the router takes the normalized remainder
+    Then each bucket is nonnegative and below the configured count
+
+  # TestModuloBucketsRejectsNarrow
+  Scenario: Count exceeds the key type
+    Given an int32 key type on a platform with wider integers
+    When the caller requests more buckets than int32 can represent
+    Then construction panics
+
+  # TestStringBucketsStable
+  Scenario: Stable string hashing
+    Given 1024 buckets
+    When the caller hashes the empty string and tenant-42
+    Then the bucket numbers are 805 and 482 respectively
+
+  # TestParseBucketSet
+  Scenario: Normalize ranges
+    Given a list of overlapping and adjacent ranges
+    When ParseBucketSet normalizes them
+    Then the string and membership checks reflect their union
+
+  # TestParseBucketSetErrors
+  Scenario: Invalid ranges
+    Given invalid bucket numbers or reversed endpoints
+    When the set is parsed
+    Then parsing returns an error
+
+  # TestBucketSetText
+  Scenario: Round trip
+    Given a bucket set in a JSON object
+    When the caller encodes and decodes it
+    Then the normalized set is preserved

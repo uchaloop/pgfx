@@ -1,0 +1,74 @@
+Feature: Routing snapshots
+
+  # TestUpdatePreservesPrimary
+  Scenario: A retained shard keeps its primary pool
+    Given the router knows two primary-capable pools
+    When an update replaces the primary of an existing shard
+    Then the router rejects it without advancing the layout version
+    And the same version can add a replica while retaining the primary
+
+  # TestRoute
+  Scenario: Route by bucket ownership
+    Given active and migrating buckets with a source replica
+    When Route resolves keys in each range
+    Then writes include the migration target only during migration and reads stay on the source
+
+  # TestRouteBucketOutOfRange
+  Scenario: Invalid custom bucket
+    Given a custom bucket function returning an out-of-range index
+    When Route resolves the key
+    Then the error matches ErrLayout
+
+  # TestMakeRouterRejectsZeroBuckets
+  Scenario: Reject matching zero-value bucket and layout counts
+    Given zero-value Buckets and Layout
+    When MakeRouter checks the routing configuration
+    Then it returns no router and an error matching ErrLayout
+
+  # TestMakeRouterRejects
+  Scenario: Reject unusable routing inputs
+    Given a missing layout, mismatched bucket count or invalid pool registration
+    When MakeRouter builds a router
+    Then construction fails
+
+  # TestRouterUpdate
+  Scenario: Start migration before cutover
+    Given an active range
+    When a direct move is rejected and a valid migration follows
+    Then the accepted version exposes both write destinations
+
+  # TestRouterUpdateRejectsOlderVersion
+  Scenario: Prevent version rollback
+    Given a router with a published layout
+    When an older layout is offered
+    Then the update fails and leaves the version intact
+
+  # TestRouterUpdateConcurrent
+  Scenario: Serialize competing updates
+    Given concurrent migration and cutover updates
+    When both writers try to publish
+    Then a cutover cannot succeed without the intermediate migration
+
+  # TestRouterUpdateRace
+  Scenario: Read a consistent version
+    Given updates and route lookups run concurrently
+    When a reader resolves a route
+    Then its write destinations match the version returned with the route
+
+  # TestTargetAttempt
+  Scenario: Primary breaker refusal
+    Given a target whose breaker is open
+    When the caller requests a permit
+    Then the error matches ErrShardUnavailable and ErrBreakerOpen
+
+  # TestLayoutCopiesConfig
+  Scenario: Immutable routing inputs
+    Given a router built from a caller-owned configuration
+    When the caller changes the original replica list
+    Then the router retains its original read destinations
+
+  # TestLayoutSnapshotOwnership
+  Scenario: Retain a valid pool snapshot
+    Given a layout built from unsorted nodes with replicas
+    When the caller mutates the input and an update references a missing replica
+    Then the original version, primary and replica stay available

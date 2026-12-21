@@ -1,88 +1,41 @@
 Feature: Environment variables, validation, and pool configuration for pgfx.Config
 
-  # TestConfigManifest, TestConfigEveryFieldSupportsEnvironmentInput
-  Scenario Outline: The manifest lists the effective environment key for every registered field
-    Given Config has the registration <registration>
-    When the application requests the manifest without loading environment variables
-    Then each of the 22 fields has a description and an effective key with the prefix <prefix>
-    And Password is marked secret and Host and Database are marked nonempty
-
-    Examples:
-      | registration                 | prefix            |
-      | unnamed                      | POSTGRES_         |
-      | replica                      | REPLICA_POSTGRES_ |
-      | postgres with WithPrefix("") | POSTGRES_         |
-
-  # TestConfigLoadEnv
-  Scenario: Load top-level and nested settings from the environment
-    Given the environment contains POSTGRES_HOST=db:6543, POSTGRES_DATABASE=app, POSTGRES_USER=reader, and POSTGRES_APP_NAME=orders
-    And a test POSTGRES_PASSWORD is set and POSTGRES_TLS_MODE=require
-    And POSTGRES_POOL_MAX_CONNS=12, POSTGRES_TIMEOUTS_CONNECT=1500ms, POSTGRES_BREAKER_FAILURES=2, and POSTGRES_BREAKER_OPEN_FOR=5s
-    When confmaker loads the unnamed Config
-    Then Host, Database, User, and AppName match the supplied strings and Password contains the supplied secret
-    And TLS.Mode is require, Pool.MaxConns is 12, and Timeouts.Connect is 1500ms
-    And Breaker.Failures is 2 and Breaker.OpenFor is 5s
-
-  # TestConfigNamedEnv
-  Scenario Outline: Loading uses the keys for the selected registration
-    Given POSTGRES_HOST=base and REPLICA_POSTGRES_HOST=replica
-    And the corresponding DATABASE keys are set for both prefixes
-    When confmaker loads <registration>
-    Then Config.Host is <host>
-
-    Examples:
-      | registration                | host    |
-      | replica                     | replica |
-      | replica with WithPrefix("") | base    |
-
-  # TestConfigInvalidEnv
-  Scenario Outline: The loader rejects invalid input
-    Given the environment contains valid Host and Database values
-    When the loader reads the environment with <change>
-    Then loading fails
-
-    Examples:
-      | change                                          |
-      | POSTGRES_HOST explicitly set to an empty string |
-      | POSTGRES_DATABASE missing                       |
-      | POSTGRES_POOL_MAX_CONNS=many                    |
-      | POSTGRES_TIMEOUTS_CONNECT=soon                  |
+  # TestConfigEveryFieldSupportsEnvironmentInput
+  Scenario: Expose configuration fields through environment tags
+    Given the exported Config fields and nested settings
+    When their environment tags are inspected
+    Then nested groups have prefixes and each leaf has an environment key
 
   # TestResolveEndpoint
   Scenario Outline: The address determines the connection host and port
     Given the database is set and Host is <address>
-    When the application validates Config and builds the connection parameters if the address is valid
+    When the application builds the connection parameters with PGPORT=6542
     Then it receives <result>
 
     Examples:
       | address          | result                    |
-      | db               | db and port 5432          |
+      | db               | db and port 6542          |
       | 192.168.1.1:6000 | 192.168.1.1 and port 6000 |
-      | ::1              | ::1 and port 5432         |
+      | ::1              | ::1 and port 6542         |
       | [::1]:6543       | ::1 and port 6543         |
       | [::1             | an address error          |
       | db:65536         | a port error              |
       | db:x             | a port error              |
-      | :5432            | a missing host error      |
 
-  # TestConfigValidateReportsEveryProblem
-  Scenario: Validate reports multiple independent errors in one call
-    Given Host is db:x, Database is empty, MaxConns is -1, and Connect is -1s
-    When the application calls Config.Validate
-    Then the result reports all four problems in any order
+  # TestNativeTimeouts
+  Scenario: Connection and server timeout settings pass through
+    Given Connect=-1s, Statement=-1ms and LockWait=500us
+    When the application prepares a pool
+    Then ConnectTimeout is -1s and the server parameters are -1 and 0 milliseconds
 
-  # TestValidateTimeouts, TestConfigValidate, TestBreakerConfigValidate
-  Scenario Outline: Validation checks configuration limits
-    Given Host=db, Database=app, User and Password are empty, and the remaining fields have their zero values
-    When the application calls Validate with <condition>
+  # TestBreakerConfigValidate
+  Scenario Outline: Validate checks the circuit breaker
+    Given a breaker configured with <condition>
+    When the application calls Validate
     Then the result is <result>
 
     Examples:
       | condition                                              | result   |
-      | all values left at their defaults                      | success  |
-      | Statement and LockWait both set to 1ms                 | success  |
-      | Statement or LockWait set to a value between 0 and 1ms | an error |
-      | a negative Connect value                               | an error |
       | Failures=1 and OpenFor=0                               | an error |
       | Failures=1 and OpenFor=1s                              | success  |
 
@@ -115,17 +68,12 @@ Feature: Environment variables, validation, and pool configuration for pgfx.Conf
       | MaxConnLifetimeJitter=-1s   |
       | MaxConnIdleTime=-1s         |
 
-  # TestMakeDBRejectsUnsafePool
-  Scenario Outline: Unsafe or invalid settings produce an error before the pool starts
-    Given Host=db, Database=app, and Config.Pool contains <settings>
-    When the application passes Config to MakeDB
-    Then MakeDB returns a nil DB and a configuration error
-
-    Examples:
-      | settings                     |
-      | MaxConns=-1                  |
-      | HealthPeriod=-1ns            |
-      | MinConns=-1, MinIdleConns=-1 |
+  # TestNativePoolSettingsBeforeStart
+  Scenario: Native pool limits are delegated to pgxpool
+    Given negative maximum, minimum and health period settings
+    When the application prepares the configuration without starting the worker
+    Then the settings are preserved
+    And starting with only a negative maximum returns the driver error
 
   # TestPoolConfigTimeouts
   Scenario: The pool receives the connection timeout and session parameters in the expected units
@@ -160,6 +108,13 @@ Feature: Environment variables, validation, and pool configuration for pgfx.Conf
       | Password is empty and PGPASSWORD is set                            | the value of PGPASSWORD                       |
       | Config.Password and PGPASSWORD are both set                        | the value of Config.Password                  |
 
+  # TestConfigTLSFallbackServerName
+  Scenario: Override the server name for all TLS connection attempts
+    Given PGHOST lists two hosts and pgx uses verify-full, prefer or allow
+    When the application sets TLS.ServerName
+    Then every TLS attempt uses the override and plaintext attempts remain plaintext
+    And without an override verify-full keeps the individual host names
+
   # TestConfigTLSServerName
   Scenario Outline: The primary TLS configuration uses the specified server name
     Given TLS.ServerName=db.internal, the mode is <mode>, and WithTLS is absent
@@ -171,14 +126,57 @@ Feature: Environment variables, validation, and pool configuration for pgfx.Conf
       | require | the primary TLS configuration uses db.internal as ServerName |
       | disable | the primary connection has no TLS configuration              |
 
-  # TestTLSOverrideSkipsFileConfiguration, TestTLSOverrideLastOptionWins, TestTLSWithoutOverrideStillValidatesFiles
-  Scenario Outline: An explicit TLS option controls pool configuration
-    Given Config specifies verify-full and a missing root certificate file
-    When the pool configuration is built with <options>
-    Then <result>
+  # TestTLSOverrideReplacesMode
+  Scenario: Override the configured TLS mode
+    Given the pool uses the default or allow mode
+    When WithTLS supplies a custom configuration or disables TLS
+    Then the primary connection uses the supplied value and has no fallbacks
 
-    Examples:
-      | options                                         | result                                                                |
-      | no WithTLS option                               | configuration fails and no pool is created                            |
-      | WithTLS with a TLS configuration                | the supplied TLS configuration is used and the fallback list is empty |
-      | WithTLS with a TLS configuration, then with nil | TLS is disabled and the fallback list is empty                        |
+  # TestTLSOverrideSkipsFileConfiguration
+  Scenario: Ignore invalid TLS settings with an explicit override
+    Given both Config and the environment specify invalid modes and missing certificate files
+    When WithTLS supplies a custom configuration or disables TLS
+    Then the pool uses the supplied value without reading the files or adding fallbacks
+
+  # TestTLSOverrideLastOptionWins
+  Scenario: Apply repeated TLS options in order
+    Given a custom TLS configuration and a nil override
+    When both options are applied in either order
+    Then the last option determines the primary connection and the fallback list is empty
+
+  # TestTLSWithoutOverrideStillValidatesFiles
+  Scenario: Validate certificate files without a TLS override
+    Given Config specifies verify-full and a missing root certificate file
+    When the pool configuration is built without WithTLS
+    Then configuration fails and no pool is created
+
+  # TestPoolConfigKeepsLibpqDefaultsWhenUserPasswordEmpty
+  Scenario: Inherited login
+    Given the explicit user and password are empty
+    When the driver resolves connection defaults
+    Then the inherited credentials are preserved
+
+  # TestPoolConfigSetsConnectionAndKeepsPasswordOutOfDSN
+  Scenario: Separate credentials from the DSN
+    Given an explicit database identity and password
+    When the pool configuration is prepared
+    Then the driver receives the password without embedding it in the connection string
+
+  # TestServicePoolSettingsPassThrough
+  Scenario: Service file precedence
+    Given a service file specifies a zero health period or negative connection minimum
+    When the application merges its pool configuration
+    Then the effective driver values are preserved
+
+  # TestConnectTimeout
+  Scenario: Resolve connection timeout before pgx builds its dialer
+    Given an environment timeout and an optional service file
+    When pgfx applies the configured duration
+    Then zero preserves native settings and parse errors
+    And an explicit duration clears the inherited dial timeout and keeps subsecond precision
+
+  # TestConnectTimeoutPoolOptions
+  Scenario: Pool options customize connection establishment
+    Given a fractional timeout overriding PGCONNECT_TIMEOUT
+    When a pool callback replaces the timeout and dialer
+    Then both callback settings survive configuration

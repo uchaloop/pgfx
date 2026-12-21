@@ -1,27 +1,17 @@
 package pgfxtest_test
 
 import (
-	"context"
-	"fmt"
-	"time"
+	"testing"
 
 	"github.com/uchaloop/pgfx/pgfxtest"
 )
 
-func ExampleMakeDB() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	db, err := pgfxtest.MakeDB(ctx)
-	if err != nil {
-		return
+func ExamplePool() {
+	test := func(t *testing.T) {
+		pool := pgfxtest.Pool(t)
+		if err := pool.Ping(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 	}
-	defer db.Close()
-
-	value, err := db.FetchValue[int](ctx, "SELECT 1")
-	if err != nil {
-		return
-	}
-
-	fmt.Println(value)
+	_ = test
 }

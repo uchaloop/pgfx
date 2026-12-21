@@ -1,4 +1,4 @@
-Feature: Fetching pages through a pool or a transaction
+Feature: Fetching pages
 
   # TestInvalidPageSpecs, TestCollectPageRejectsBeforeQuery
   Scenario Outline: The specification is validated before the database is queried
@@ -7,32 +7,32 @@ Feature: Fetching pages through a pool or a transaction
     Then the outcome is <result>
 
     Examples:
-      | specification                                         | result                        |
-      | valid Bounds or a pointer to them                     | one query for a nonempty page |
-      | a valid Selection or a pointer to it                  | one query for a nonempty page |
-      | nil or a typed nil pointer of either type             | ErrBounds, zero queries       |
-      | a zero-value Selection, zero Limit or negative Offset | ErrBounds, zero queries       |
+      | specification                     | result                        |
+      | valid Bounds with a fixed order   | one query for a nonempty page |
+      | valid Bounds from Order.Spec   | one query for a nonempty page |
+      | unknown sort field                | ErrSort, zero queries         |
+      | nonpositive Limit or negative Offset | ErrBounds, zero queries    |
 
-  # TestBoundsRequireExactMarkers, TestPageOrderMarker, TestSkipPageDollarQuote
-  Scenario: SQL validation recognizes only actual parameter markers
-    Given Bounds requires @limit and @offset, and Selection also requires exactly one @order
-    When a required marker appears only inside quotes, a dollar-quoted string, a comment or a longer name
-    Then validation rejects the query before calling Query
-    And validation also rejects a second actual @order marker for Selection
+  # TestPageNamedFilters
+  Scenario: Fixed ordering and named filters coexist with page bounds
+    Given a fixed ORDER BY and named filters called limit, offset and order
+    When the caller requests a page
+    Then pgfx appends positional bounds after all distinct filter arguments
+    And the fixed order is preserved
 
-  # TestCollectPageRejectsBeforeQuery, TestPageOrderMarker
+  # TestCollectPageRejectsBeforeQuery, TestCollectPagePastTheEnd
   Scenario: Caller-supplied arguments and pagination parameters are kept separate
-    Given Selection specifies the sort order and the SQL uses the same filter twice
+    Given Order.Spec specifies the sort order and the SQL uses the same filter twice
     When the caller supplies a filter value
     Then both occurrences receive the same value and the original argument map is preserved
     And Query is never called if the filter value is missing
-    And validation rejects caller-supplied limit or offset for either specification type, or order for Selection, before calling Query
+    And Query is never called if a filter argument is unused
 
   # TestCollectPage, TestTotalRowHidesTotal
   Scenario: A nonempty page takes one query
-    Given two rows contain item fields and a final total column with the value 9
+    Given two rows contain item fields and a final total column with the value 5
     When the caller requests a page of size 2
-    Then List contains both items in query order, mapped using db tags, and Total is 9
+    Then List contains both items in query order, mapped using db tags, and Total is 5
     And the item struct needs no total field, the rows are closed and no further query runs
 
   # TestCollectPageEmpty, TestCollectPagePastTheEnd
@@ -45,20 +45,20 @@ Feature: Fetching pages through a pool or a transaction
     Examples:
       | offset | second result        | total | count |
       | 0      | not needed           | 0     | 1     |
-      | 10     | one row with total=7 | 7     | 2     |
+      | 10     | one row with total=5 | 5     | 2     |
       | 10     | zero rows            | 0     | 2     |
 
   # TestCollectPageRequiresTotal, TestPageRejectsExcessRows
   Scenario: A result that violates the contract yields no partial response
     Given the query returned rows without a final total column or more rows than Limit allows
     When FetchPage processes the result
-    Then it returns an error and a zero-value Result and closes the returned rows
+    Then it returns an error and a nil slice and a zero total and closes the returned rows
 
   # TestCollectPageReturnsQueryError
   Scenario Outline: The caller can identify the original error
     Given the source returns a sentinel error during <stage>
     When FetchPage is called
-    Then errors.Is matches the cause and FetchPage returns a zero-value Result
+    Then errors.Is matches the cause and FetchPage returns a nil slice and a zero total
     And all returned row sets are closed
 
     Examples:
@@ -69,10 +69,51 @@ Feature: Fetching pages through a pool or a transaction
       | Rows.Err when metadata is absent                          |
       | the second Query for an empty page with a positive offset |
 
-  # TestFetchPageIntegration, TestPagerSelectionIntegration, TestTxFetchPageIntegration
-  Scenario: Public entry points query the selected pool or transaction
-    Given PostgreSQL contains rows matching a query with a deterministic sort order
-    When the caller reads a page through DB.FetchPage
-    Then List and Total match the query results
-    When the caller inserts a matching row in an open transaction and calls Tx.FetchPage
-    Then the result includes the transaction's uncommitted row
+  # TestOrderRejectedBeforeQuery
+  Scenario: Invalid order or bounds
+    Given a sort key outside the mapping or invalid page bounds
+    When FetchPage prepares the statement
+    Then ErrSort or ErrBounds is returned before querying
+
+  # TestPageRetryRestoresBounds
+  Scenario: Retry after a failed total lookup
+    Given a page with limit 10 and offset 30 whose empty result triggers a lookup with limit 1 and offset 0
+    When the lookup fails and the next pool executes the prepared query
+    Then the original filter, limit 10 and offset 30 are restored and the next result is returned
+
+  # TestFetchCursor
+  Scenario: Read one extra row to detect the next page
+    Given a named filter and a limit of two
+    When the query returns zero to three rows
+    Then only the third row triggers cursor extraction from the second row
+    And a zero cursor can still indicate another page
+
+  # TestFetchCursorInvalidInput
+  Scenario: Reject invalid cursor arguments before querying
+    Given a nonpositive or overflowing limit, mismatched named arguments or a nil cursor function
+    When FetchCursor prepares the query
+    Then invalid limits return ErrBounds, argument mismatches return errors and a nil function panics
+
+  # TestFetchCursorErrors
+  Scenario: Discard partial cursor pages
+    Given a query failure, a lookahead scan failure or an iteration failure
+    When FetchCursor reads the page
+    Then the original error is returned without items or a next cursor
+
+  # TestPageCapacity, TestPaginationEmptyCapacity
+  Scenario: Reserve space only for expected items
+    Given empty, partial or inconsistent page counts
+    When rows are collected
+    Then empty slices have zero capacity and count hints never truncate rows
+
+  # TestPageCountScan
+  Scenario: Read only the count after a page past the end
+    Given a second query with an unused field or invalid metadata, rows or count
+    When scanning the count
+    Then unused fields are skipped and failures discard all results
+
+  # TestLazyPreparation
+  Scenario: Prepare filters once on the first admitted attempt
+    Given page and cursor operations share named filters
+    When filters change before the first call and again before a retry
+    Then both retries reuse the values from the first call

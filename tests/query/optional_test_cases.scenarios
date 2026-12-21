@@ -1,0 +1,22 @@
+Feature: Optional query results
+
+  # TestFetchOptionalRow, TestFetchOptionalRowTerminalError
+  Scenario Outline: An optional fetch distinguishes a missing row from an error
+    Given a query yields <outcome>
+    When the application calls pgfx.FetchOptionalRow with a transaction
+    Then it receives <result>
+    And if the result set was successfully opened, it is closed
+
+    Examples:
+      | outcome                                                       | result                                  |
+      | an empty result set with no error                             | nil, nil                                |
+      | one row                                                       | a pointer to the decoded struct, nil    |
+      | two rows                                                      | nil, pgx.ErrTooManyRows                 |
+      | pgx.ErrNoRows during the query or decoding                    | nil, the original error                 |
+      | an iteration error before the first row or after the only row | nil, the iteration error                |
+
+  # TestFetchOptionalValue
+  Scenario: Distinguish zero and absence
+    Given a scalar result containing no rows, one zero or two values
+    When FetchOptionalValue consumes it
+    Then rows close and the caller receives nil, a pointer to zero or ErrTooManyRows respectively

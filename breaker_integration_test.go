@@ -14,230 +14,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func makeBreakerDB(t *testing.T, cfg Config) *DB {
-	t.Helper()
-
-	db, err := MakeDB(context.Background(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	t.Cleanup(db.Close)
-
-	return db
-}
-
-func isBreakerOpen(breaker *Breaker) bool {
-	_, attempt, err := breaker.Attempt(context.Background())
-	if err != nil {
-		return errors.Is(err, ErrBreakerOpen)
-	}
-
-	attempt.Release()
-
-	return false
-}
-
-func TestBreakerRepeatedStatementTimeoutsIntegration(t *testing.T) {
-	cfg := makeIntegrationConfig(t, time.Second)
-	cfg.Timeouts.Statement = 50 * time.Millisecond
-	cfg.Breaker = BreakerConfig{Failures: 3, OpenFor: time.Minute}
-	db := makeBreakerDB(t, cfg)
-
-	for i := range 3 {
-		if isBreakerOpen(db.Breaker()) {
-			t.Fatalf("opened after %d timeouts", i)
-		}
-
-		_, err := db.Exec(t.Context(), "SELECT pg_sleep(1)")
-		if !isStatementTimeout(err) {
-			t.Fatalf("query %d: %v", i, err)
-		}
-	}
-
-	if !isBreakerOpen(db.Breaker()) {
-		t.Fatal("three statement timeouts with successful acquires did not open the breaker")
-	}
-}
-
-func isStatementTimeout(err error) bool {
-	pgErr, isPgError := errors.AsType[*pgconn.PgError](err)
-
-	return isPgError && pgErr.Code == "57014"
-}
-
-func TestAttemptTransactionCountsOnce(t *testing.T) {
-	cfg := makeIntegrationConfig(t, time.Second)
-	cfg.Breaker = BreakerConfig{Failures: 2, OpenFor: time.Minute}
-	db := makeBreakerDB(t, cfg)
-
-	runTimedOutTransaction := func() {
-		ctx, attempt, err := db.Breaker().Attempt(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		err = db.Transaction(ctx, pgx.TxOptions{}, func(tx *Tx) error {
-			if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout = 50"); err != nil {
-				return err
-			}
-
-			_, err := tx.Exec(ctx, "SELECT pg_sleep(1)")
-
-			return err
-		})
-
-		if !isStatementTimeout(err) {
-			t.Fatalf("transaction: %v", err)
-		}
-
-		attempt.Done(err)
-	}
-
-	runTimedOutTransaction()
-
-	if isBreakerOpen(db.Breaker()) {
-		t.Fatal("one failed transaction counted more than once")
-	}
-
-	runTimedOutTransaction()
-
-	if !isBreakerOpen(db.Breaker()) {
-		t.Fatal("two failed transactions did not open the breaker")
-	}
-}
-
-func TestBreakerNetworkTimeoutIntegration(t *testing.T) {
-	cfg := makeIntegrationConfig(t, time.Second)
-	cfg.Breaker = BreakerConfig{Failures: 1, OpenFor: time.Minute}
-	db := makeBreakerDB(t, cfg)
-
-	conn, err := db.Acquire(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := conn.Conn().PgConn().Conn().SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
-		t.Fatal(err)
-	}
-
-	_, err = conn.Exec(t.Context(), "SELECT 1")
-
-	closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	_ = conn.Conn().Close(closeCtx)
-	conn.Release()
-
-	if !pgconn.Timeout(err) || errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected a network timeout, got %v", err)
-	}
-
-	if !isBreakerOpen(db.Breaker()) {
-		t.Fatal("a network timeout did not open the breaker")
-	}
-}
-
-func TestBreakerCancelIntegration(t *testing.T) {
-	cfg := makeIntegrationConfig(t, time.Second)
-	cfg.Breaker = BreakerConfig{Failures: 1, OpenFor: time.Minute}
-	db := makeBreakerDB(t, cfg)
-
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-
-	if _, err := db.Exec(ctx, "SELECT 1"); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected cancellation, got %v", err)
-	}
-
-	if isBreakerOpen(db.Breaker()) {
-		t.Fatal("a cancelled query opened the breaker")
-	}
-}
-
-// probeUntilClosed runs probe operations until one succeeds, then checks that
-// the breaker is closed: two operations in a row are granted.
-func probeUntilClosed(t *testing.T, db *DB, deadline time.Duration) {
-	t.Helper()
-
-	ctx, cancel := context.WithTimeout(t.Context(), deadline)
-	defer cancel()
-
-	for {
-		attemptCtx, attempt, err := db.Breaker().Attempt(ctx)
-		if err == nil {
-			queryCtx, queryCancel := context.WithTimeout(attemptCtx, time.Second)
-			_, queryErr := db.Exec(queryCtx, "SELECT 1")
-			queryCancel()
-			attempt.Done(queryErr)
-
-			if queryErr == nil {
-				break
-			}
-		}
-
-		select {
-		case <-ctx.Done():
-			t.Fatal("no successful probe before the deadline")
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
-
-	for range 2 {
-		if isBreakerOpen(db.Breaker()) {
-			t.Fatal("a successful probe did not close the breaker")
-		}
-	}
-}
-
-// failUntilOpen runs failing operations until the breaker refuses them.
-func failUntilOpen(t *testing.T, db *DB, deadline time.Duration) {
-	t.Helper()
-
-	ctx, cancel := context.WithTimeout(t.Context(), deadline)
-	defer cancel()
-
-	for !isBreakerOpen(db.Breaker()) {
-		attemptCtx, attempt, err := db.Breaker().Attempt(ctx)
-		if err != nil {
-			continue
-		}
-
-		queryCtx, queryCancel := context.WithTimeout(attemptCtx, time.Second)
-		_, queryErr := db.Exec(queryCtx, "SELECT 1")
-		queryCancel()
-		attempt.Done(queryErr)
-
-		if queryErr == nil {
-			t.Fatal("a query succeeded while the server was unreachable")
-		}
-
-		if ctx.Err() != nil {
-			t.Fatal("the breaker did not open before the deadline")
-		}
-	}
-}
-
-func TestBreakerProxyRecoveryIntegration(t *testing.T) {
-	cfg := makeIntegrationConfig(t, 500*time.Millisecond)
-	proxy := startTCPProxy(t, cfg.Host)
-	cfg.Host = proxy.Addr()
-	cfg.Breaker = BreakerConfig{Failures: 2, OpenFor: 200 * time.Millisecond}
-	db := makeBreakerDB(t, cfg)
-
-	probeUntilClosed(t, db, 5*time.Second)
-
-	proxy.Stop(t)
-	failUntilOpen(t, db, 10*time.Second)
-
-	proxy.Start(t)
-	probeUntilClosed(t, db, 10*time.Second)
-}
-
-// tcpProxy forwards TCP connections to a target. Stop closes its listener and
-// every established connection, so clients see a real transport failure.
 type tcpProxy struct {
 	target string
 	addr   string
@@ -246,21 +25,6 @@ type tcpProxy struct {
 	listener net.Listener
 	conns    map[net.Conn]struct{}
 	wg       sync.WaitGroup
-}
-
-func startTCPProxy(t *testing.T, target string) *tcpProxy {
-	t.Helper()
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	proxy := &tcpProxy{target: target, addr: listener.Addr().String(), conns: make(map[net.Conn]struct{})}
-	proxy.serve(listener)
-	t.Cleanup(func() { proxy.Stop(t) })
-
-	return proxy
 }
 
 func (p *tcpProxy) Addr() string {
@@ -293,6 +57,7 @@ func (p *tcpProxy) Stop(t *testing.T) {
 	for conn := range p.conns {
 		_ = conn.Close()
 	}
+
 	p.mu.Unlock()
 
 	done := make(chan struct{})
@@ -332,14 +97,16 @@ func (p *tcpProxy) serve(listener net.Listener) {
 				return
 			}
 
-			p.wg.Go(func() { p.pipe(client, upstream) })
-			p.wg.Go(func() { p.pipe(upstream, client) })
+			p.wg.Go(func() {
+				p.pipe(client, upstream)
+			})
+			p.wg.Go(func() {
+				p.pipe(upstream, client)
+			})
 		}
 	})
 }
 
-// track registers a forwarded pair; it refuses (and closes) the pair when the
-// proxy has stopped meanwhile.
 func (p *tcpProxy) track(conns ...net.Conn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -371,6 +138,234 @@ func (p *tcpProxy) pipe(dst, src net.Conn) {
 	_ = src.Close()
 }
 
+func isBreakerOpen(breaker *Breaker) bool {
+	_, attempt, err := breaker.Attempt(context.Background())
+	if err != nil {
+		return errors.Is(err, ErrBreakerOpen)
+	}
+
+	attempt.Release()
+
+	return false
+}
+
+func TestBreakerRepeatedStatementTimeoutsIntegration(t *testing.T) {
+	cfg := makeIntegrationConfig(t, time.Second)
+	cfg.Timeouts.Statement = 50 * time.Millisecond
+	cfg.Breaker = BreakerConfig{Failures: 3, OpenFor: time.Minute}
+	db := makeTestPool(t, cfg)
+
+	for i := range 3 {
+		if isBreakerOpen(BreakerFor(db)) {
+			t.Fatalf("opened after %d timeouts", i)
+		}
+
+		_, err := db.Exec(t.Context(), "SELECT pg_sleep(1)")
+		if !isStatementTimeout(err) {
+			t.Fatalf("query %d: %v", i, err)
+		}
+	}
+
+	if !isBreakerOpen(BreakerFor(db)) {
+		t.Fatal("three statement timeouts with successful acquires did not open the breaker")
+	}
+}
+
+func isStatementTimeout(err error) bool {
+	pgErr, isPgError := errors.AsType[*pgconn.PgError](err)
+
+	return isPgError && pgErr.Code == "57014"
+}
+
+func TestAttemptTransactionCountsOnce(t *testing.T) {
+	cfg := makeIntegrationConfig(t, time.Second)
+	cfg.Breaker = BreakerConfig{Failures: 2, OpenFor: time.Minute}
+	db := makeTestPool(t, cfg)
+
+	runTimedOutTransaction := func() {
+		ctx, attempt, err := BreakerFor(db).Attempt(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		err = pgx.BeginTxFunc(
+			ctx,
+			db,
+			pgx.TxOptions{},
+			func(tx pgx.Tx) error {
+				if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout = 50"); err != nil {
+					return err
+				}
+
+				if _, err := tx.Exec(ctx, "SELECT pg_sleep(1)"); err != nil {
+					return err
+				}
+
+				return nil
+			},
+		)
+
+		if !isStatementTimeout(err) {
+			t.Fatalf("transaction: %v", err)
+		}
+
+		attempt.Done(err)
+	}
+
+	runTimedOutTransaction()
+
+	if isBreakerOpen(BreakerFor(db)) {
+		t.Fatal("one failed transaction counted more than once")
+	}
+
+	runTimedOutTransaction()
+
+	if !isBreakerOpen(BreakerFor(db)) {
+		t.Fatal("two failed transactions did not open the breaker")
+	}
+}
+
+func TestBreakerNetworkTimeoutIntegration(t *testing.T) {
+	cfg := makeIntegrationConfig(t, time.Second)
+	cfg.Breaker = BreakerConfig{Failures: 1, OpenFor: time.Minute}
+	db := makeTestPool(t, cfg)
+
+	conn, err := db.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := conn.Conn().PgConn().Conn().SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = conn.Exec(t.Context(), "SELECT 1")
+
+	closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	_ = conn.Conn().Close(closeCtx)
+	conn.Release()
+
+	if !pgconn.Timeout(err) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected a network timeout, got %v", err)
+	}
+
+	if !isBreakerOpen(BreakerFor(db)) {
+		t.Fatal("a network timeout did not open the breaker")
+	}
+}
+
+func TestBreakerCancelIntegration(t *testing.T) {
+	cfg := makeIntegrationConfig(t, time.Second)
+	cfg.Breaker = BreakerConfig{Failures: 1, OpenFor: time.Minute}
+	db := makeTestPool(t, cfg)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if _, err := db.Exec(ctx, "SELECT 1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+
+	if isBreakerOpen(BreakerFor(db)) {
+		t.Fatal("a cancelled query opened the breaker")
+	}
+}
+
+func probeUntilClosed(t *testing.T, db *pgxpool.Pool, deadline time.Duration) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), deadline)
+	defer cancel()
+
+	for {
+		attemptCtx, attempt, err := BreakerFor(db).Attempt(ctx)
+		if err == nil {
+			queryCtx, queryCancel := context.WithTimeout(attemptCtx, time.Second)
+			_, errQuery := db.Exec(queryCtx, "SELECT 1")
+			queryCancel()
+			attempt.Done(errQuery)
+
+			if errQuery == nil {
+				break
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			t.Fatal("no successful probe before the deadline")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	for range 2 {
+		if isBreakerOpen(BreakerFor(db)) {
+			t.Fatal("a successful probe did not close the breaker")
+		}
+	}
+}
+
+func failUntilOpen(t *testing.T, db *pgxpool.Pool, deadline time.Duration) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), deadline)
+	defer cancel()
+
+	for !isBreakerOpen(BreakerFor(db)) {
+		attemptCtx, attempt, err := BreakerFor(db).Attempt(ctx)
+		if err != nil {
+			continue
+		}
+
+		queryCtx, queryCancel := context.WithTimeout(attemptCtx, time.Second)
+		_, errQuery := db.Exec(queryCtx, "SELECT 1")
+		queryCancel()
+		attempt.Done(errQuery)
+
+		if errQuery == nil {
+			t.Fatal("a query succeeded while the server was unreachable")
+		}
+
+		if ctx.Err() != nil {
+			t.Fatal("the breaker did not open before the deadline")
+		}
+	}
+}
+
+func TestBreakerProxyRecoveryIntegration(t *testing.T) {
+	cfg := makeIntegrationConfig(t, 500*time.Millisecond)
+	proxy := startTCPProxy(t, cfg.Host)
+	cfg.Host = proxy.Addr()
+	cfg.Breaker = BreakerConfig{Failures: 2, OpenFor: 200 * time.Millisecond}
+	db := makeTestPool(t, cfg)
+
+	probeUntilClosed(t, db, 5*time.Second)
+
+	proxy.Stop(t)
+	failUntilOpen(t, db, 10*time.Second)
+
+	proxy.Start(t)
+	probeUntilClosed(t, db, 10*time.Second)
+}
+
+func startTCPProxy(t *testing.T, target string) *tcpProxy {
+	t.Helper()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxy := &tcpProxy{target: target, addr: listener.Addr().String(), conns: make(map[net.Conn]struct{})}
+	proxy.serve(listener)
+	t.Cleanup(func() {
+		proxy.Stop(t)
+	})
+
+	return proxy
+}
+
 func TestBreakerPostgresRestart(t *testing.T) {
 	ctl, data := os.Getenv("PGFX_HEALTH_PG_CTL"), os.Getenv("PGFX_HEALTH_PG_DATA")
 	if len(ctl) == 0 || len(data) == 0 {
@@ -379,7 +374,7 @@ func TestBreakerPostgresRestart(t *testing.T) {
 
 	cfg := makeIntegrationConfig(t, 500*time.Millisecond)
 	cfg.Breaker = BreakerConfig{Failures: 2, OpenFor: 500 * time.Millisecond}
-	db := makeBreakerDB(t, cfg)
+	db := makeTestPool(t, cfg)
 
 	if _, err := db.Exec(t.Context(), "SELECT 1"); err != nil {
 		t.Fatal(err)
@@ -403,8 +398,6 @@ func TestBreakerPostgresRestart(t *testing.T) {
 	probeUntilClosed(t, db, 10*time.Second)
 }
 
-// waitForServer polls a plain connection, independent of any breaker, until
-// the server accepts it or the deadline passes.
 func waitForServer(t *testing.T, cfg Config, deadline time.Duration) {
 	t.Helper()
 

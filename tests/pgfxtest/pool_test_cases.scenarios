@@ -1,0 +1,13 @@
+Feature: Test database selection
+
+  # TestPoolProviderRequiresTestTarget
+  Scenario: Require explicit test settings
+    Given production credentials exist but the test host or database is missing
+    When the test pool is requested
+    Then the helper returns an error without a pool
+
+  # TestPoolProviderInvalidMaxConns
+  Scenario: Validate the test connection limit
+    Given a malformed, fractional or overflowing limit
+    When the test pool is requested
+    Then the error names PGFX_TEST_MAX_CONNS and no pool is returned

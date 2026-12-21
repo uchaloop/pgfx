@@ -14,11 +14,26 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+type failedMetricsRewriter struct{ err error }
+
+func (r failedMetricsRewriter) RewriteQuery(
+	context.Context,
+	*pgx.Conn,
+	string,
+	[]any,
+) (string, []any, error) {
+	return "", nil, r.err
+}
+
 // TestQueryMetricsIntegration drives a real batch and a real copy through the
 // pool: both go through pgx paths that a plain QueryTracer never sees.
 func TestQueryMetricsIntegration(t *testing.T) {
-	t.Run("metrics_only", func(t *testing.T) { testQueryMetricsIntegration(t) })
-	t.Run("with_tracing", func(t *testing.T) { testQueryMetricsIntegration(t, WithTrace()) })
+	t.Run("metrics_only", func(t *testing.T) {
+		testQueryMetricsIntegration(t)
+	})
+	t.Run("with_tracing", func(t *testing.T) {
+		testQueryMetricsIntegration(t, WithTrace())
+	})
 }
 
 func testQueryMetricsIntegration(t *testing.T, opts ...Option) {
@@ -38,20 +53,13 @@ func testQueryMetricsIntegration(t *testing.T, opts ...Option) {
 	defer cancel()
 
 	opts = append(opts, WithQueryMetrics(collect), WithSQLInQueryMetrics(true))
-	db, err := MakeDB(
-		ctx,
-		makeIntegrationConfig(t, 5*time.Second),
-		opts...,
-	)
+	db, err := openTestPool(t, ctx, makeIntegrationConfig(t, 5*time.Second), opts...)
 	if err != nil {
-		t.Fatalf("MakeDB: %v", err)
+		t.Fatalf("pool startup: %v", err)
 	}
 
-	t.Cleanup(db.Close)
-
-	// Never drop or share another test's table.
 	table := fmt.Sprintf("pgfx_integration_metrics_%d", time.Now().UnixNano())
-	if _, err := db.Exec(ctx, "create table "+table+" (id bigint primary key)"); err != nil {
+	if _, err := db.Exec(ctx, "CREATE TABLE "+table+" (id bigint PRIMARY KEY)"); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
 
@@ -59,17 +67,16 @@ func testQueryMetricsIntegration(t *testing.T, opts ...Option) {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cleanupCancel()
 
-		if _, err := db.Exec(cleanupCtx, "drop table "+table); err != nil {
+		if _, err := db.Exec(cleanupCtx, "DROP TABLE "+table); err != nil {
 			t.Errorf("cleanup table: %v", err)
 		}
 	})
 
 	batch := &pgx.Batch{}
-	batch.Queue("insert into " + table + " (id) values (1)")
-	batch.Queue("insert into " + table + " (id) values (2)")
+	batch.Queue("INSERT INTO " + table + " (id) VALUES (1)")
+	batch.Queue("INSERT INTO " + table + " (id) VALUES (2)")
 
-	batchCtx := WithQueryName(ctx, "items.sync")
-	results := db.SendBatch(batchCtx, batch)
+	results := db.SendBatch(WithQueryName(ctx, "items.sync"), batch)
 	defer results.Close()
 
 	if err := results.Close(); err != nil {
@@ -80,9 +87,8 @@ func testQueryMetricsIntegration(t *testing.T, opts ...Option) {
 		t.Fatalf("repeated Close: %v", err)
 	}
 
-	copyCtx := WithQueryName(ctx, "items.load")
 	copied, err := db.CopyFrom(
-		copyCtx,
+		WithQueryName(ctx, "items.load"),
 		pgx.Identifier{table},
 		[]string{"id"},
 		pgx.CopyFromRows([][]any{{int64(3)}, {int64(4)}, {int64(5)}}),
@@ -99,9 +105,10 @@ func testQueryMetricsIntegration(t *testing.T, opts ...Option) {
 	snapshot := append([]QueryMetric(nil), metrics...)
 	mu.Unlock()
 
-	var batchMetric, copyMetric *QueryMetric
-
-	var batchCount, copyCount int
+	var (
+		batchMetric, copyMetric *QueryMetric
+		batchCount, copyCount   int
+	)
 
 	for i, metric := range snapshot {
 		switch metric.Kind {
@@ -139,8 +146,8 @@ func testQueryMetricsIntegration(t *testing.T, opts ...Option) {
 		t.Errorf("batch Err = %v, want nil", batchMetric.Err)
 	}
 
-	if want := "insert into " + table + " (id) values (1); insert into " + table +
-		" (id) values (2)"; batchMetric.SQL != want {
+	if want := "INSERT INTO " + table + " (id) VALUES (1); INSERT INTO " + table +
+		" (id) VALUES (2)"; batchMetric.SQL != want {
 		t.Errorf("batch SQL = %q, want %q", batchMetric.SQL, want)
 	}
 
@@ -171,30 +178,30 @@ func testQueryMetricsIntegration(t *testing.T, opts ...Option) {
 	errRewrite := errors.New("rewrite failed")
 	errCallback := errors.New("callback failed")
 
-	for _, tc := range []struct {
-		name    string
-		batch   *pgx.Batch
-		wantErr error
+	tests := []struct {
+		name        string
+		batch       *pgx.Batch
+		errExpected error
 	}{
 		{
 			name: "early_error",
 			batch: func() *pgx.Batch {
 				b := &pgx.Batch{}
-				b.Queue("select 1", failedMetricsRewriter{err: errRewrite})
+				b.Queue("SELECT 1", failedMetricsRewriter{err: errRewrite})
 
 				return b
 			}(),
-			wantErr: errRewrite,
+			errExpected: errRewrite,
 		},
 		{
-			name:    "execution_error",
-			batch:   makeBatch("insert into "+table+" values (10)", "insert into "+table+" values (10)"),
-			wantErr: nil,
+			name:        "execution_error",
+			batch:       makeBatch("INSERT INTO "+table+" VALUES (10)", "INSERT INTO "+table+" VALUES (10)"),
+			errExpected: nil,
 		},
 		{
 			name: "scan_error",
 			batch: func() *pgx.Batch {
-				b := makeBatch("select 'not-an-integer'::text")
+				b := makeBatch("SELECT 'not-an-integer'::text")
 				b.QueuedQueries[0].QueryRow(func(row pgx.Row) error {
 					var n int
 
@@ -203,26 +210,28 @@ func testQueryMetricsIntegration(t *testing.T, opts ...Option) {
 
 				return b
 			}(),
-			wantErr: nil,
+			errExpected: nil,
 		},
 		{
 			name: "callback_error",
 			batch: func() *pgx.Batch {
-				b := makeBatch("select 1")
+				b := makeBatch("SELECT 1")
 				b.QueuedQueries[0].Exec(func(pgconn.CommandTag) error { return errCallback })
 
 				return b
 			}(),
-			wantErr: errCallback,
+			errExpected: errCallback,
 		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			br := db.SendBatch(WithQueryName(ctx, tc.name), tc.batch)
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			br := db.SendBatch(WithQueryName(ctx, tt.name), tt.batch)
 			defer br.Close()
 
 			for range 2 {
-				if err := br.Close(); err == nil || tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
-					t.Fatalf("Close = %v, want failure (%v)", err, tc.wantErr)
+				if err := br.Close(); err == nil || tt.errExpected != nil && !errors.Is(err, tt.errExpected) {
+					t.Fatalf("Close = %v, want failure (%v)", err, tt.errExpected)
 				}
 			}
 
@@ -232,7 +241,7 @@ func testQueryMetricsIntegration(t *testing.T, opts ...Option) {
 			var matchedMetrics []QueryMetric
 
 			for _, m := range metrics {
-				if m.Name == tc.name {
+				if m.Name == tt.name {
 					matchedMetrics = append(matchedMetrics, m)
 				}
 			}
@@ -242,7 +251,7 @@ func testQueryMetricsIntegration(t *testing.T, opts ...Option) {
 			}
 
 			m := matchedMetrics[0]
-			if m.Kind != KindBatch || m.Err == nil || tc.wantErr != nil && !errors.Is(m.Err, tc.wantErr) {
+			if m.Kind != KindBatch || m.Err == nil || tt.errExpected != nil && !errors.Is(m.Err, tt.errExpected) {
 				t.Fatalf("unexpected error metric: %+v", m)
 			}
 		})
@@ -250,7 +259,7 @@ func testQueryMetricsIntegration(t *testing.T, opts ...Option) {
 
 	var count int
 
-	if err := db.QueryRow(ctx, "select count(*) from "+table+" where id = 10").Scan(&count); err != nil || count != 0 {
+	if err := db.QueryRow(ctx, "SELECT COUNT(*) FROM "+table+" WHERE id = 10").Scan(&count); err != nil || count != 0 {
 		t.Fatalf("failed batch should roll back: count=%d, err=%v", count, err)
 	}
 
@@ -301,7 +310,7 @@ func testQueryMetricsIntegration(t *testing.T, opts ...Option) {
 		if err == nil {
 			t.Fatal("expected statement description error")
 		}
-		// Pin the missing end hook so a dependency fix prompts a docs update.
+
 		mu.Lock()
 		defer mu.Unlock()
 
@@ -311,10 +320,4 @@ func testQueryMetricsIntegration(t *testing.T, opts ...Option) {
 			}
 		}
 	})
-}
-
-type failedMetricsRewriter struct{ err error }
-
-func (r failedMetricsRewriter) RewriteQuery(context.Context, *pgx.Conn, string, []any) (string, []any, error) {
-	return "", nil, r.err
 }

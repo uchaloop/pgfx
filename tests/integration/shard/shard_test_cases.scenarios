@@ -1,0 +1,29 @@
+Feature: Shard migration and replication
+
+  # TestMigration
+  Scenario: A third shard receives a range from the first of two owners
+    Given two routers initially share a layout of 1024 buckets
+    When one begins migration and the other writes with the old layout
+    Then the old writer must catch up and its late data must be copied
+    When the destination refuses new connections
+    Then shard.Exec reports source success and target failure while another shard stays available
+    When the destination recovers and an older copy races a live update
+    Then a duplicate retry preserves the highest version on both shards
+    And every bucket routes to its expected owner after cutover
+
+  # TestPhysicalReplica
+  Scenario: A physical standby serves reads after primary failure
+    Given the standby has replayed a write committed after its base backup
+    Then it rejects a locking read
+    When the primary is stopped
+    Then shard.FetchValue returns the replicated value
+    And a write is refused while the primary breaker is open
+
+  # TestShardDockerRecovery
+  Scenario: Retry a dual write after the destination restarts
+    Given a migrating key already exists on the source and destination
+    When the destination stops and a newer version is written
+    Then the source commits and the destination breaker opens
+    And an unrelated key remains writable
+    When the destination restarts and the same router retries the write
+    Then both shards hold the newer version even after a stale retry
