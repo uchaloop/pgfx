@@ -10,6 +10,8 @@ import (
 	"github.com/exaring/otelpgx"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
@@ -19,60 +21,6 @@ var (
 	_ pgx.BatchTracer    = metricsTracer{}
 	_ pgx.CopyFromTracer = metricsTracer{}
 )
-
-func TestQueryName(t *testing.T) {
-	ctx := WithQueryName(context.Background(), "orders.get_by_id")
-	if got := QueryName(ctx); got != "orders.get_by_id" {
-		t.Fatalf("QueryName = %q, want orders.get_by_id", got)
-	}
-
-	if got := QueryName(context.Background()); len(got) != 0 {
-		t.Fatalf("QueryName without a name = %q, want empty", got)
-	}
-}
-
-func TestMetricsTracerOmitsSQLByDefault(t *testing.T) {
-	var got []QueryMetric
-	tracer := metricsTracer{fn: func(metric QueryMetric) {
-		got = append(got, metric)
-	}}
-
-	ctx := WithQueryName(context.Background(), "orders.list")
-	ctx = tracer.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: "select secret"})
-	errExpected := errors.New("query failed")
-	tracer.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{
-		CommandTag: pgconn.NewCommandTag("SELECT 3"),
-		Err:        errExpected,
-	})
-
-	if len(got) != 1 {
-		t.Fatalf("callback count = %d, want 1", len(got))
-	}
-
-	if got[0].Kind != KindQuery {
-		t.Errorf("Kind = %v, want query", got[0].Kind)
-	}
-
-	if got[0].Name != "orders.list" {
-		t.Errorf("Name = %q, want orders.list", got[0].Name)
-	}
-
-	if len(got[0].SQL) != 0 {
-		t.Errorf("SQL = %q, want empty", got[0].SQL)
-	}
-
-	if got[0].RowsAffected != 3 {
-		t.Errorf("RowsAffected = %d, want 3", got[0].RowsAffected)
-	}
-
-	if !errors.Is(got[0].Err, errExpected) {
-		t.Errorf("Err = %v, want %v", got[0].Err, errExpected)
-	}
-
-	if got[0].Duration < 0 {
-		t.Errorf("Duration = %v, want non-negative", got[0].Duration)
-	}
-}
 
 func makeBatch(statements ...string) *pgx.Batch {
 	batch := &pgx.Batch{}
@@ -84,6 +32,42 @@ func makeBatch(statements ...string) *pgx.Batch {
 	return batch
 }
 
+func TestQueryName(t *testing.T) {
+	require.Equal(t, "orders.get_by_id", QueryName(WithQueryName(t.Context(), "orders.get_by_id")))
+
+	assert.Len(t, QueryName(t.Context()), 0)
+}
+
+func TestMetricsTracerOmitsSQLByDefault(t *testing.T) {
+	var got []QueryMetric
+
+	tracer := metricsTracer{fn: func(metric QueryMetric) {
+		got = append(got, metric)
+	}}
+
+	ctx := WithQueryName(t.Context(), "orders.list")
+	ctx = tracer.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: "SELECT secret"})
+	errExpected := errors.New("query failed")
+	tracer.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{
+		CommandTag: pgconn.NewCommandTag("SELECT 3"),
+		Err:        errExpected,
+	})
+
+	require.Len(t, got, 1)
+
+	assert.Equal(t, KindQuery, got[0].Kind)
+
+	assert.Equal(t, "orders.list", got[0].Name)
+
+	assert.Len(t, got[0].SQL, 0)
+
+	assert.EqualValues(t, 3, got[0].RowsAffected)
+
+	assert.ErrorIs(t, got[0].Err, errExpected)
+
+	assert.GreaterOrEqual(t, got[0].Duration, time.Duration(0))
+}
+
 func TestQueryKindLabels(t *testing.T) {
 	for kind, want := range map[QueryKind]string{
 		KindQuery:    "query",
@@ -91,24 +75,20 @@ func TestQueryKindLabels(t *testing.T) {
 		KindCopyFrom: "copy_from",
 		QueryKind(9): "unknown",
 	} {
-		if got := kind.String(); got != want {
-			t.Errorf(
-				"QueryKind(%d) = %q, want %q",
-				kind,
-				got,
-				want,
-			)
-		}
+		assert.Equal(t, want, kind.String())
 	}
 }
 
 func TestMetricsTracerBatchIsOneObservation(t *testing.T) {
 	var got []QueryMetric
-	tracer := metricsTracer{fn: func(metric QueryMetric) { got = append(got, metric) }}
 
-	ctx := WithQueryName(context.Background(), "orders.sync")
+	tracer := metricsTracer{fn: func(metric QueryMetric) {
+		got = append(got, metric)
+	}}
+
+	ctx := WithQueryName(t.Context(), "orders.sync")
 	ctx = tracer.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{
-		Batch: makeBatch("select 1", "insert into orders values (1)"),
+		Batch: makeBatch("SELECT 1", "INSERT INTO orders VALUES (1)"),
 	})
 
 	tracer.TraceBatchQuery(ctx, nil, pgx.TraceBatchQueryData{
@@ -119,117 +99,107 @@ func TestMetricsTracerBatchIsOneObservation(t *testing.T) {
 	})
 	tracer.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{})
 
-	// One metric for the lifecycle, not a latency for each statement.
-	if len(got) != 1 {
-		t.Fatalf("callback count = %d, want 1", len(got))
-	}
+	require.Len(t, got, 1)
 
-	if got[0].Kind != KindBatch {
-		t.Errorf("Kind = %v, want batch", got[0].Kind)
-	}
+	assert.Equal(t, KindBatch, got[0].Kind)
 
-	if got[0].Name != "orders.sync" {
-		t.Errorf("Name = %q, want orders.sync", got[0].Name)
-	}
+	assert.Equal(t, "orders.sync", got[0].Name)
 
-	if got[0].RowsAffected != 5 {
-		t.Errorf("RowsAffected = %d, want 5 (summed over the batch)", got[0].RowsAffected)
-	}
+	assert.EqualValues(t, 5, got[0].RowsAffected)
 
-	if len(got[0].SQL) != 0 {
-		t.Errorf("SQL = %q, want empty", got[0].SQL)
-	}
+	assert.Len(t, got[0].SQL, 0)
 
-	if got[0].Err != nil {
-		t.Errorf("Err = %v, want nil", got[0].Err)
-	}
+	assert.Nil(t, got[0].Err)
 }
 
 func TestMetricsTracerBatchKeepsStatementError(t *testing.T) {
 	var got QueryMetric
-	tracer := metricsTracer{fn: func(metric QueryMetric) { got = metric }}
+
+	tracer := metricsTracer{fn: func(metric QueryMetric) {
+		got = metric
+	}}
 
 	errExpected := errors.New("statement failed")
 	errLater := errors.New("another statement failed")
 
-	ctx := tracer.TraceBatchStart(context.Background(), nil, pgx.TraceBatchStartData{
-		Batch: makeBatch("select 1"),
+	ctx := tracer.TraceBatchStart(t.Context(), nil, pgx.TraceBatchStartData{
+		Batch: makeBatch("SELECT 1"),
 	})
 	tracer.TraceBatchQuery(ctx, nil, pgx.TraceBatchQueryData{Err: errExpected})
 	tracer.TraceBatchQuery(ctx, nil, pgx.TraceBatchQueryData{Err: errLater})
 	tracer.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{})
 
-	// The batch itself ended clean, so the first statement error is what there is
-	// to report.
-	if !errors.Is(got.Err, errExpected) {
-		t.Fatalf("Err = %v, want %v", got.Err, errExpected)
-	}
+	assert.ErrorIs(t, got.Err, errExpected)
 }
 
 func TestMetricsTracerBatchEndErrorWins(t *testing.T) {
 	var got QueryMetric
-	tracer := metricsTracer{fn: func(metric QueryMetric) { got = metric }}
+
+	tracer := metricsTracer{fn: func(metric QueryMetric) {
+		got = metric
+	}}
 
 	errStatement := errors.New("statement failed")
 	errExpected := errors.New("batch failed")
 
-	ctx := tracer.TraceBatchStart(context.Background(), nil, pgx.TraceBatchStartData{
-		Batch: makeBatch("select 1"),
+	ctx := tracer.TraceBatchStart(t.Context(), nil, pgx.TraceBatchStartData{
+		Batch: makeBatch("SELECT 1"),
 	})
 	tracer.TraceBatchQuery(ctx, nil, pgx.TraceBatchQueryData{Err: errStatement})
 	tracer.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{Err: errExpected})
 
-	if !errors.Is(got.Err, errExpected) {
-		t.Fatalf("Err = %v, want %v", got.Err, errExpected)
-	}
+	assert.ErrorIs(t, got.Err, errExpected)
 }
 
 func TestMetricsTracerBatchIncludesSQLWhenEnabled(t *testing.T) {
 	var got QueryMetric
+
 	tracer := metricsTracer{
-		fn:            func(metric QueryMetric) { got = metric },
+		fn: func(metric QueryMetric) {
+			got = metric
+		},
 		isSQLIncluded: true,
 	}
 
-	batch := makeBatch("select 1", "select 2")
-	ctx := tracer.TraceBatchStart(context.Background(), nil, pgx.TraceBatchStartData{Batch: batch})
+	batch := makeBatch("SELECT 1", "SELECT 2")
+	ctx := tracer.TraceBatchStart(t.Context(), nil, pgx.TraceBatchStartData{Batch: batch})
 	batch.QueuedQueries[0].SQL = "rewritten"
 	tracer.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{})
 
-	if got.SQL != "select 1; select 2" {
-		t.Fatalf("SQL = %q, want the queued statements joined", got.SQL)
-	}
+	assert.Equal(t, "SELECT 1; SELECT 2", got.SQL)
 }
 
 func TestMetricsTracerBatchEndIsIdempotent(t *testing.T) {
-	for name, earlyErr := range map[string]error{"success": nil, "early_error": errors.New("prepare failed")} {
+	for name, errEarly := range map[string]error{"success": nil, "early_error": errors.New("prepare failed")} {
 		t.Run(name, func(t *testing.T) {
 			var got []QueryMetric
-			tracer := metricsTracer{fn: func(m QueryMetric) { got = append(got, m) }}
-			ctx := tracer.TraceBatchStart(context.Background(), nil, pgx.TraceBatchStartData{})
+
+			tracer := metricsTracer{fn: func(m QueryMetric) {
+				got = append(got, m)
+			}}
+			ctx := tracer.TraceBatchStart(t.Context(), nil, pgx.TraceBatchStartData{})
 			start := ctx.Value(batchStartKey{}).(*batchStart)
 			start.startedAt = time.Now().Add(-time.Second)
-			tracer.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{Err: earlyErr})
+			tracer.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{Err: errEarly})
 			tracer.TraceBatchQuery(ctx, nil, pgx.TraceBatchQueryData{CommandTag: pgconn.NewCommandTag("SELECT 9")})
 			tracer.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{Err: errors.New("later error")})
-			if len(got) != 1 {
-				t.Fatalf("callback count = %d, want 1", len(got))
-			}
+			require.Len(t, got, 1)
 
-			if got[0].Err != earlyErr || got[0].RowsAffected != 0 || got[0].Duration < time.Second {
-				t.Fatalf("unexpected metric: %+v", got[0])
-			}
+			require.Equal(t, errEarly, got[0].Err)
+			require.EqualValues(t, 0, got[0].RowsAffected)
+			require.GreaterOrEqual(t, got[0].Duration, time.Second)
 
-			if start.rows != 0 {
-				t.Fatal("late query callback mutated ended batch")
-			}
+			assert.EqualValues(t, 0, start.rows)
 		})
 	}
 }
 
 func TestMetricsTracerConcurrentBatches(t *testing.T) {
-	var mu sync.Mutex
-	var got []QueryMetric
+	var (
+		mu  sync.Mutex
+		got []QueryMetric
+	)
+
 	tracer := metricsTracer{fn: func(m QueryMetric) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -240,34 +210,34 @@ func TestMetricsTracerConcurrentBatches(t *testing.T) {
 
 	for range 20 {
 		wg.Go(func() {
-			ctx := tracer.TraceBatchStart(context.Background(), nil, pgx.TraceBatchStartData{})
+			ctx := tracer.TraceBatchStart(t.Context(), nil, pgx.TraceBatchStartData{})
 			tracer.TraceBatchQuery(ctx, nil, pgx.TraceBatchQueryData{CommandTag: pgconn.NewCommandTag("SELECT 2")})
 			tracer.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{})
 		})
 	}
 
 	wg.Wait()
-	if len(got) != 20 {
-		t.Fatalf("callback count = %d, want 20", len(got))
-	}
+	require.Len(t, got, 20)
 
 	for _, m := range got {
-		if m.Kind != KindBatch || m.RowsAffected != 2 {
-			t.Fatalf("state leaked across batches: %+v", m)
-		}
+		require.Equal(t, KindBatch, m.Kind)
+		assert.EqualValues(t, 2, m.RowsAffected)
 	}
 }
 
 func TestMetricsTracerCopyFrom(t *testing.T) {
 	var got QueryMetric
+
 	tracer := metricsTracer{
-		fn:            func(metric QueryMetric) { got = metric },
+		fn: func(metric QueryMetric) {
+			got = metric
+		},
 		isSQLIncluded: true,
 	}
 
 	errExpected := errors.New("copy failed")
 
-	ctx := WithQueryName(context.Background(), "orders.load")
+	ctx := WithQueryName(t.Context(), "orders.load")
 	ctx = tracer.TraceCopyFromStart(ctx, nil, pgx.TraceCopyFromStartData{
 		TableName:   pgx.Identifier{"orders"},
 		ColumnNames: []string{"id"},
@@ -277,70 +247,70 @@ func TestMetricsTracerCopyFrom(t *testing.T) {
 		Err:        errExpected,
 	})
 
-	if got.Kind != KindCopyFrom {
-		t.Errorf("Kind = %v, want copy_from", got.Kind)
-	}
+	assert.Equal(t, KindCopyFrom, got.Kind)
 
-	if got.Name != "orders.load" {
-		t.Errorf("Name = %q, want orders.load", got.Name)
-	}
+	assert.Equal(t, "orders.load", got.Name)
 
-	if got.RowsAffected != 7 {
-		t.Errorf("RowsAffected = %d, want 7", got.RowsAffected)
-	}
+	assert.EqualValues(t, 7, got.RowsAffected)
 
-	if !errors.Is(got.Err, errExpected) {
-		t.Errorf("Err = %v, want %v", got.Err, errExpected)
-	}
-	// A table name is not a statement, so nothing lands in SQL even when the
-	// option is on.
-	if len(got.SQL) != 0 {
-		t.Errorf("SQL = %q, want empty", got.SQL)
-	}
+	assert.ErrorIs(t, got.Err, errExpected)
+
+	assert.Len(t, got.SQL, 0)
 }
 
 func TestMetricsTracerIgnoresEndsWithoutStart(t *testing.T) {
-	calls := 0
-	tracer := metricsTracer{fn: func(QueryMetric) { calls++ }}
+	var calls int
 
-	tracer.TraceQueryEnd(context.Background(), nil, pgx.TraceQueryEndData{})
-	tracer.TraceBatchQuery(context.Background(), nil, pgx.TraceBatchQueryData{})
-	tracer.TraceBatchEnd(context.Background(), nil, pgx.TraceBatchEndData{})
-	tracer.TraceCopyFromEnd(context.Background(), nil, pgx.TraceCopyFromEndData{})
+	tracer := metricsTracer{fn: func(QueryMetric) {
+		calls++
+	}}
 
-	if calls != 0 {
-		t.Fatalf("callback count = %d, want 0", calls)
-	}
+	tracer.TraceQueryEnd(t.Context(), nil, pgx.TraceQueryEndData{})
+	tracer.TraceBatchQuery(t.Context(), nil, pgx.TraceBatchQueryData{})
+	tracer.TraceBatchEnd(t.Context(), nil, pgx.TraceBatchEndData{})
+	tracer.TraceCopyFromEnd(t.Context(), nil, pgx.TraceCopyFromEndData{})
+
+	assert.EqualValues(t, 0, calls)
 }
 
 func TestMetricsTracerComposesWithSpans(t *testing.T) {
 	recorder := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
-	ctx, parent := provider.Tracer("pgfx-test").Start(context.Background(), "parent")
+	t.Cleanup(func() {
+		_ = provider.Shutdown(context.Background())
+	})
+	ctx, parent := provider.Tracer("pgfx-test").Start(t.Context(), "parent")
 	defer parent.End()
 
 	ctx = WithQueryName(ctx, "orders.sync")
 	var got []QueryMetric
+
 	tracer := makeOptions(
 		WithTrace(otelpgx.WithTracerProvider(provider)),
-		WithQueryMetrics(func(m QueryMetric) { got = append(got, m) }),
+		WithQueryMetrics(func(m QueryMetric) {
+			got = append(got, m)
+		}),
 	).buildTracer()
 
 	batchTracer := tracer.(pgx.BatchTracer)
-	batchCtx := batchTracer.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{Batch: makeBatch("select 1")})
-	batchTracer.TraceBatchQuery(batchCtx, nil, pgx.TraceBatchQueryData{SQL: "select 1", CommandTag: pgconn.NewCommandTag("SELECT 1")})
+	batchCtx := batchTracer.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{Batch: makeBatch("SELECT 1")})
+	batchTracer.TraceBatchQuery(
+		batchCtx,
+		nil,
+		pgx.TraceBatchQueryData{SQL: "SELECT 1", CommandTag: pgconn.NewCommandTag("SELECT 1")},
+	)
 	batchTracer.TraceBatchEnd(batchCtx, nil, pgx.TraceBatchEndData{})
 	copyTracer := tracer.(pgx.CopyFromTracer)
 	copyCtx := copyTracer.TraceCopyFromStart(ctx, nil, pgx.TraceCopyFromStartData{TableName: pgx.Identifier{"orders"}})
 	copyTracer.TraceCopyFromEnd(copyCtx, nil, pgx.TraceCopyFromEndData{CommandTag: pgconn.NewCommandTag("COPY 2")})
-	if len(got) != 2 || got[0].Kind != KindBatch || got[1].Kind != KindCopyFrom {
-		t.Fatalf("composed metrics = %+v", got)
-	}
+	require.Len(t, got, 2)
+	require.Equal(t, KindBatch, got[0].Kind)
+	require.Equal(t, KindCopyFrom, got[1].Kind)
 
-	if got[0].Name != "orders.sync" || got[1].Name != "orders.sync" || got[0].RowsAffected != 1 || got[1].RowsAffected != 2 {
-		t.Fatalf("context or row counts lost: %+v", got)
-	}
+	require.Equal(t, "orders.sync", got[0].Name)
+	require.Equal(t, "orders.sync", got[1].Name)
+	require.EqualValues(t, 1, got[0].RowsAffected)
+	require.EqualValues(t, 2, got[1].RowsAffected)
 
 	var isBatchSpan, isCopySpan bool
 
@@ -349,7 +319,6 @@ func TestMetricsTracerComposesWithSpans(t *testing.T) {
 		isCopySpan = isCopySpan || span.Name() == `copy_from "orders"`
 	}
 
-	if !isBatchSpan || !isCopySpan {
-		t.Fatalf("missing composed spans: batch=%t, copy=%t", isBatchSpan, isCopySpan)
-	}
+	require.True(t, isBatchSpan)
+	assert.True(t, isCopySpan)
 }

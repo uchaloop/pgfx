@@ -1,32 +1,4 @@
-Feature: Managing nested pgfx transactions
-
-  # TestTxBeginNestedWrapsNativeTransaction
-  Scenario: BeginNested gives the caller control of the child transaction
-    Given the outer transaction can open a child transaction
-    When the application calls BeginNested
-    Then the child transaction is opened exactly once and the returned wrapper wraps that child
-    And neither transaction has been committed or rolled back
-
-  # TestTxBeginNestedReturnsBeginError
-  Scenario: BeginNested returns no transaction on error
-    Given opening a nested transaction returns error E
-    When the application calls BeginNested
-    Then the method returns nil and the original error E
-    And the outer transaction has not ended
-
-  # TestTxTransactionCommitsNestedTransaction; PostgreSQL: TestTransactionValuePostgres
-  Scenario: A successful callback commits only the nested transaction
-    Given an outer transaction is open
-    When Transaction passes the child transaction to the callback and the callback returns nil
-    Then the child transaction commits successfully and the method returns nil
-    And the outer transaction remains open
-
-  # TestTxTransactionRollsBackNestedTransaction
-  Scenario: A callback error rolls back the child transaction
-    Given an outer transaction is open
-    When the Transaction callback returns error E
-    Then the child transaction is rolled back and the method returns E
-    And the outer transaction remains open
+Feature: Transactions and savepoints
 
   # TestTxTransactionRollsBackAndRepanics
   Scenario Outline: A panic propagates after rollback
@@ -37,11 +9,11 @@ Feature: Managing nested pgfx transactions
 
     Examples:
       | method           |
-      | Transaction      |
-      | TransactionValue |
+      | BeginFunc        |
+      | BeginValue       |
 
-  # TestTransactionValue
-  Scenario Outline: TransactionValue returns a value only after the savepoint is released successfully
+  # TestBeginValue
+  Scenario Outline: BeginValue returns a value only after the savepoint is released successfully
     Given the callback returns a pointer to 7 if invoked
     When the nested operation finishes with <outcome>
     Then the callback runs <calls> times and the application receives <result>
@@ -54,3 +26,15 @@ Feature: Managing nested pgfx transactions
       | callback error                              | 1     | nil and the callback error          |
       | commit error                                | 1     | nil and the commit error            |
       | callback error followed by a rollback error | 1     | nil and the original callback error |
+
+  # TestBeginTxValueOptions
+  Scenario: Forward transaction options
+    Given a read-only repeatable-read transaction
+    When BeginTxValue runs a successful callback
+    Then the driver sees the requested options and the committed result reaches the caller
+
+  # TestBeginTxValueFailure
+  Scenario: Discard an uncommitted value
+    Given a transaction with explicit options
+    When the callback returns 42 and an error
+    Then the transaction rolls back and the caller receives zero and the original error

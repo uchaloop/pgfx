@@ -1,0 +1,37 @@
+Feature: Batch results
+
+  # TestQueueValueCardinality
+  Scenario: Strict scalar cardinality
+    Given a queued scalar destination initially set to 42
+    When the callback reads zero or two rows
+    Then it closes the rows and preserves 42 with ErrNoRows or ErrTooManyRows respectively
+
+  # TestQueueOptionalValue
+  Scenario: Optional scalar cardinality
+    Given a destination pointing to 42
+    When the callback reads no rows, one zero or two rows
+    Then it stores nil, stores a pointer to zero or preserves the pointer with ErrTooManyRows respectively
+
+  # TestQueueNilDestination
+  Scenario: Reject a nil destination before sending SQL
+    Given a batch with an existing query
+    When any typed queue helper receives a nil destination
+    Then it panics without adding a query or removing the existing one
+
+  # TestQueueExecOne
+  Scenario: Check affected rows in a batch
+    Given a queued update with a bound argument
+    When the driver reports zero, one or two rows
+    Then the callback returns ErrNoRows, nil or ErrTooManyRows respectively
+
+  # TestQueueResults
+  Scenario: Decode queued rows in order
+    Given two rows with IDs 2 and 1 and a single row with ID 7
+    When queued list and single-row callbacks read their corresponding results
+    Then struct and scalar lists retain input order, strict and optional structs contain ID 7 and all rows close
+
+  # TestQueueRowsFailure
+  Scenario: Discard partial results
+    Given a previously populated destination and a decoding failure on the second row
+    When the queued list callback runs
+    Then the callback returns the original error, leaves the destination unchanged and closes the rows

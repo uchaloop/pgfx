@@ -1,16 +1,10 @@
 Feature: Reading from available databases in priority order
 
   # TestReadWithFallbackRejectsInput
-  Scenario Outline: An invalid database list or callback prevents reads
-    Given the caller supplies <input>
+  Scenario: An empty pool list prevents reads
+    Given the caller supplies an empty pool list
     When the caller invokes ReadWithFallback
-    Then the function returns the zero value and an error without performing a read
-
-    Examples:
-      | input                                                  |
-      | an empty database list                                 |
-      | a list with nil after a valid database                 |
-      | a list containing one database and a nil read callback |
+    Then the function returns the zero value and ErrNoPool without performing a read
 
   # TestReadWithFallbackOrder
   Scenario: The first successful read ends the search
@@ -72,3 +66,96 @@ Feature: Reading from available databases in priority order
     Then the result is zero and errors.Is matches both causes
     And the causes are labeled "read db (1 of 3)" and "read database 2 of 3"
     And the third database is never queried and its label is absent from the error
+
+  # TestFallbackBreaker
+  Scenario: An open pool cannot be read
+    Given a pool whose breaker has opened
+    When ReadWithFallback tries that pool
+    Then the callback is skipped and ErrBreakerOpen is returned
+
+  # TestFallbackCanceled
+  Scenario: Cancellation before the first attempt
+    Given a canceled request
+    When the caller supplies two pools
+    Then no callback runs and the error matches context.Canceled
+
+  # TestFallbackClosedPool
+  Scenario: Closed pool
+    Given a closed pool followed by a working alternative
+    When the caller attempts a read
+    Then the second attempt succeeds and a lone closed pool returns its original error
+
+  # TestFetchValueWithFallbackEmptyPools
+  Scenario: No candidate
+    Given an empty pool list
+    When FetchValueWithFallback starts
+    Then the error matches ErrNoPool
+
+  # TestIsUnavailable, TestSQLStateAvailabilityPolicy
+  Scenario: Classify failures
+    Given server, network and application errors
+    When the reader evaluates availability
+    Then only availability failures allow a retry and unrelated SQLSTATE codes do not
+
+  # TestOperationDeadlines, TestReadUnavailableDeadlineWrappers
+  Scenario: Timeout boundaries
+    Given a deadline wrapped by a network operation, hook or callback
+    When IsUnavailable examines the causes
+    Then only a connection deadline qualifies and an unrelated joined statement error prevents fallback
+
+  # TestPageValidationBeforeFallback
+  Scenario: Reject invalid pages before pool selection
+    Given an open breaker
+    When the caller passes invalid bounds, an unknown sort field or a missing filter
+    Then the input error precedes breaker refusal and a valid page reaches the breaker
+
+  # TestReadWithFallback2Order
+  Scenario: Two results belong to one attempt
+    Given a callback returning two values
+    When the first pool fails and the next succeeds
+    Then only the successful pair is returned and a terminal error clears both values
+
+  # TestRepeatedPoolAttempts
+  Scenario: Repeat a pool explicitly
+    Given the same pool appears twice
+    When the first attempt fails with a closed-pool error
+    Then the second entry is tried and its value is returned
+
+  # TestTypedFallbackEmptyPools
+  Scenario: Typed reads with no candidate
+    Given no pools and valid query inputs
+    When the list, struct, optional and page helpers are called
+    Then every helper returns ErrNoPool and zero results
+
+  # TestFetchCursorWithFallbackInput
+  Scenario: Cursor input is checked before pool selection
+    Given an empty pool list
+    When a cursor query is prepared
+    Then a nil cursor panics and invalid bounds take precedence over missing arguments
+    And valid input returns ErrNoPool with no rows, a zero cursor and no next page
+
+  # TestFallbackClassification
+  Scenario: Each pool failure is inspected only when a decision is needed
+    Given one or two failing pools with independent breaker settings
+    When a read exhausts the pools
+    Then each error is unwrapped once except the final error without a breaker
+    And all original causes remain available to the caller
+
+  # TestFallbackProbePanic
+  Scenario: A panic during classification releases the probe
+    Given a half-open breaker with one probe available
+    When unwrapping the read error panics
+    Then the panic propagates and another probe can start immediately
+
+  # TestFallbackCanceledAfterFailure
+  Scenario: Cancellation ends a read before retry classification
+    Given two pools without breakers
+    When the first read cancels its context and returns an error
+    Then the caller receives context cancellation without unwrapping the error
+
+  # TestNestedFallback
+  Scenario: An outer attempt owns the breaker outcome
+    Given a read inside an active attempt on the same pool
+    When the read returns a wrapped EOF
+    Then only a possible retry requires unwrapping the failure
+    And the nested read leaves the breaker unchanged

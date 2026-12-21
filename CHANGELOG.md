@@ -5,6 +5,77 @@ All notable changes to this module are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Lower the minimum Go version for the library from 1.27.0 to 1.26.0.
+  The integration test module requires Go 1.27.0.
+- **Breaking**. Use `shard.Read(ctx, router, key, read)`,
+  `shard.ReadFrom(ctx, target, read)` and `shard.PartitionBy(router, items, key)`
+  in place of generic methods.
+- **Breaking**. Pool modules now provide a lazy `*Ping`. Remove separate ping
+  modules and configure checks through `Config.Ping`. Each observation reports
+  the original error or nil. The caller owns observation and shutdown timing.
+- Replace the standalone sharding demo with executable examples in `shard`.
+  Run `go test -v -run '^Example' ./shard` without a PostgreSQL server.
+- **Breaking**. Rename `shard.ModuloBuckets` and `shard.StringBuckets` to
+  `shard.MakeModuloBuckets` and `shard.MakeStringBuckets`.
+- **Breaking**. Rename `page.Key.Desc` to `page.Key.IsDesc`. Replace `page.Pager`
+  and `page.Limits` with application-level parsing, defaults and size limits.
+- **Breaking**. Replace `MakeModule` and `MakeModuleFor` with `Module` and
+  `ModuleFor(name)`. Supply options separately via `Options`, `OptionsFor` or
+  a matching `[]pgfx.Option` provider. Inject native `*pgxpool.Pool` through Fx. Register database
+  modules before consumers so consumers stop first. Tests use `pgfxtest.Pool`
+  or `pgfxtest.PoolWithConfig` in place of `MakeDB`.
+- **Breaking**. Replace methods on `*pgfx.DB` and `*pgfx.Tx` with package
+  functions accepting a pool or `pgx.Tx`. Use `BeginValue` for transactions
+  and savepoints, `BeginTxValue` for explicit options and `pgx.AppendRows`
+  for buffer reuse.
+- **Breaking**. Optional reads return `(*T, error)`. Fallback reads take
+  an ordered slice of pools and respect each pool's breaker.
+- **Breaking**. Replace `WithStartupPing()` with `Config.IsStartupPingEnabled`.
+  Configure `StatementCacheCapacity`, `DescriptionCacheCapacity` and
+  `DefaultQueryExecMode` on `Config`.
+  Set connection hooks through `WithPoolConfig`.
+- **Breaking**. Compare `SQLState(err)` with `pgerrcode` constants in place
+  of `IsSQLState` and individual SQLSTATE predicates. Removed `ErrNoConnState`.
+- **Breaking**. Pass `page.Bounds` and named arguments to `FetchPage` and
+  `FetchPageWithFallback`. Both return `([]T, int64, error)`. `MakeBounds`
+  takes int64 values. Remove
+  `LIMIT @limit OFFSET @offset` and dynamic `ORDER BY @order` from queries.
+  pgfx appends these clauses after rewriting filters with `pgx.StrictNamedArgs`.
+  Use named filters only. Positional placeholders are no longer rejected.
+- **Breaking**. Renamed `Master` to `Primary` on `shard.NodeSpec` and
+  `shard.Shard`. The `SHARDS_NODES` format is unchanged. `ValidateTransition`
+  rejects primary pool name changes for retained shards.
+- **Breaking**. Limit shard layouts to 1,048,576 buckets and 65,535 shards.
+  On cancellation, `Router.Each` skips pending work and waits for active callbacks.
+- Reduced allocations for shard routing, reads and writes.
+- Update pgx to v5.13.0 and OpenTelemetry SDK and trace to v1.48.0.
+
+### Added
+
+- `shard.Exec` for single-statement writes with per-destination results.
+- Routed row, scalar, optional, page and cursor queries in `shard` using the
+  same source selection and replica fallback as `shard.Read`.
+- `Querier`, `Execer`, error-only `Exec` and single-row `ExecOne`.
+- Optional scalar reads, `ReadWithFallback2` and eight typed fallback helpers,
+  including `FetchCursorWithFallback` for keyset pagination.
+- Typed batch reads and `QueueExecOne` for native pgx batches, including
+  batches started with `pgx.Batch.BeginTx`.
+- `FetchCursor` for keyset pagination with one lookahead row and no count query.
+- `page.Sortable.WithTie` returns a `page.Order` with `Spec` and `SpecMany`.
+  Use `page.MakeMappedOrder` to build a `page.MappedOrder` for custom sort keys.
+
+### Fixed
+
+- Bucket range normalization at the maximum integer.
+- Preserve pgx connection timeout defaults when `Config.Timeouts.Connect` is
+  zero and honor explicit overrides with sub-second precision.
+- Distinguish wrapped network timeouts from closed connections when deciding
+  whether to retry a read or count a breaker failure.
+
 ## [0.16.0] - 2026-12-09
 
 ### Changed
@@ -93,7 +164,7 @@ This release contains breaking API changes.
 
 - `DB.FetchPage` and `Tx.FetchPage` read one page and the matching row count in
   a single statement: the query binds `@limit`/`@offset` through `pgx.NamedArgs`
-  and ends with a `total` column such as `count(*) OVER () AS total`. A page past
+  and ends with a `total` column such as `COUNT(*) OVER () AS total`. A page past
   the end of a non-empty result re-reads the total; the list is never nil.
 - `page.MakeBounds` converts a page number and size into LIMIT/OFFSET and
   rejects values below 1 or offset overflow with `page.ErrBounds`.
@@ -385,6 +456,7 @@ This release contains breaking API changes.
   stack - its only config-surface dependency is the zero-dep
   `github.com/uchaloop/secret` module for the masked password.
 
+[Unreleased]: https://github.com/uchaloop/pgfx/compare/v0.16.0...HEAD
 [0.16.0]: https://github.com/uchaloop/pgfx/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/uchaloop/pgfx/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/uchaloop/pgfx/compare/v0.14.0...v0.15.0

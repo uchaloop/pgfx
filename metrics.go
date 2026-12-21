@@ -25,20 +25,6 @@ const (
 	KindCopyFrom
 )
 
-// String returns the kind as a metric label value.
-func (k QueryKind) String() string {
-	switch k {
-	case KindQuery:
-		return "query"
-	case KindBatch:
-		return "batch"
-	case KindCopyFrom:
-		return "copy_from"
-	default:
-		return "unknown"
-	}
-}
-
 // QueryMetric is one observed operation, passed to a QueryMetricFunc.
 type QueryMetric struct {
 	// Kind is what was observed: a query, a batch or a copy. Use it as a metric
@@ -48,7 +34,7 @@ type QueryMetric struct {
 	// Name is the bounded label from WithQueryName ("" if unset) - use it as the
 	// metric label, never SQL (raw statements have unbounded cardinality).
 	Name string
-	// Connection is the connection name from MakeModuleFor or WithName ("" if
+	// Connection is the connection name from ModuleFor or WithName ("" if
 	// unnamed). Names come from configuration, so it is a bounded label for
 	// per-connection and per-shard metrics.
 	Connection string
@@ -89,19 +75,6 @@ type QueryMetricFunc func(QueryMetric)
 
 type queryNameKey struct{}
 
-// WithQueryName tags ctx with a bounded query name used as QueryMetric.Name. Set
-// it per call site (e.g. "orders.get_by_id"); keep the set of names small.
-func WithQueryName(ctx context.Context, name string) context.Context {
-	return context.WithValue(ctx, queryNameKey{}, name)
-}
-
-// QueryName returns the name set by WithQueryName, or "" if none.
-func QueryName(ctx context.Context) string {
-	name, _ := ctx.Value(queryNameKey{}).(string)
-
-	return name
-}
-
 type queryStartKey struct{}
 
 type queryStart struct {
@@ -111,9 +84,6 @@ type queryStart struct {
 
 type batchStartKey struct{}
 
-// batchStart accumulates one batch while its results are read. The three batch
-// callbacks run in sequence for a batch, and pgx.BatchResults is not
-// safe for concurrent use either, so the counters need no locking.
 type batchStart struct {
 	startedAt time.Time
 	sql       string
@@ -124,11 +94,37 @@ type batchStart struct {
 
 type copyStartKey struct{}
 
-// metricsTracer reports query, batch and copy lifecycles exposed by pgx hooks.
 type metricsTracer struct {
 	fn            QueryMetricFunc
 	isSQLIncluded bool
 	connection    string
+}
+
+// String returns the kind as a metric label value.
+func (k QueryKind) String() string {
+	switch k {
+	case KindQuery:
+		return "query"
+	case KindBatch:
+		return "batch"
+	case KindCopyFrom:
+		return "copy_from"
+	default:
+		return "unknown"
+	}
+}
+
+// WithQueryName tags ctx with a bounded query name used as QueryMetric.Name. Set
+// it per call site (e.g. "products.fetch"); keep the set of names small.
+func WithQueryName(ctx context.Context, name string) context.Context {
+	return context.WithValue(ctx, queryNameKey{}, name)
+}
+
+// QueryName returns the name set by WithQueryName, or "" if none.
+func QueryName(ctx context.Context) string {
+	name, _ := ctx.Value(queryNameKey{}).(string)
+
+	return name
 }
 
 func (t metricsTracer) TraceQueryStart(
@@ -149,8 +145,8 @@ func (t metricsTracer) TraceQueryEnd(
 	_ *pgx.Conn,
 	data pgx.TraceQueryEndData,
 ) {
-	start, isOK := ctx.Value(queryStartKey{}).(queryStart)
-	if !isOK {
+	start, ok := ctx.Value(queryStartKey{}).(queryStart)
+	if !ok {
 		return
 	}
 
@@ -187,8 +183,8 @@ func (t metricsTracer) TraceBatchQuery(
 	_ *pgx.Conn,
 	data pgx.TraceBatchQueryData,
 ) {
-	start, isOK := ctx.Value(batchStartKey{}).(*batchStart)
-	if !isOK || start.isEnded {
+	start, ok := ctx.Value(batchStartKey{}).(*batchStart)
+	if !ok || start.isEnded {
 		return
 	}
 
@@ -204,18 +200,16 @@ func (t metricsTracer) TraceBatchEnd(
 	_ *pgx.Conn,
 	data pgx.TraceBatchEndData,
 ) {
-	start, isOK := ctx.Value(batchStartKey{}).(*batchStart)
-	if !isOK || start.isEnded {
+	start, ok := ctx.Value(batchStartKey{}).(*batchStart)
+	if !ok || start.isEnded {
 		return
 	}
 
-	// pgx can end a batch on a SendBatch early error and again on Close.
-	// Mark it before invoking user code, including in case that code panics.
 	start.isEnded = true
 
 	err := data.Err
 	if err == nil {
-		// A statement can fail on a batch that ends without an error of its own.
+
 		err = start.err
 	}
 
@@ -243,8 +237,8 @@ func (t metricsTracer) TraceCopyFromEnd(
 	_ *pgx.Conn,
 	data pgx.TraceCopyFromEndData,
 ) {
-	startedAt, isOK := ctx.Value(copyStartKey{}).(time.Time)
-	if !isOK {
+	startedAt, ok := ctx.Value(copyStartKey{}).(time.Time)
+	if !ok {
 		return
 	}
 
@@ -258,7 +252,6 @@ func (t metricsTracer) TraceCopyFromEnd(
 	})
 }
 
-// batchSQL joins the statements a batch queued, in the order they were queued.
 func batchSQL(batch *pgx.Batch) string {
 	if batch == nil {
 		return ""

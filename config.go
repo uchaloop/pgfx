@@ -1,8 +1,8 @@
 package pgfx
 
 import (
+	"crypto/tls"
 	"errors"
-	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -14,41 +14,47 @@ import (
 	"github.com/uchaloop/validate"
 )
 
-// defaultPostgresPort is the port used when an endpoint omits one.
-const defaultPostgresPort uint16 = 5432
+var _ validate.Validator = Config{}
 
-// Config is the serializable configuration of a single Postgres connection. It
-// carries only plain, serializable values - no tracer, hooks, or other runtime
-// dependencies (those are passed to [MakeDB] as [Option] values).
-//
-// The `env` tags let a loader fill it from the environment (see
-// github.com/uchaloop/confmaker). They are inert strings, so the Config type
-// itself depends only on the standard-library-only github.com/uchaloop/secret/v2
-// module.
-//
-// Host and Database must be supplied by the deployment. User and Password are
-// optional: when empty they fall back to libpq's defaults (PGUSER / the OS user,
-// and PGPASSWORD / .pgpass).
+// Config defines one PostgreSQL pool. Unset connection fields inherit pgx
+// defaults. Supply runtime dependencies and callbacks through [Option].
+// The env tags support github.com/uchaloop/confmaker/v3. A loader must
+// populate the struct before Fx constructs the pool.
 type Config struct {
-	// Host is the endpoint as "host" or "host:port". A port in the string wins;
-	// when omitted, 5432 applies. IPv6 with a port must be bracketed
-	// ("[::1]:5433").
-	Host string `env:"POSTGRES_HOST,nonempty" envDoc:"PostgreSQL host or host:port; port defaults to 5432."`
+	// IsStartupPingEnabled checks connectivity in the Fx start hook.
+	// By default startup does not wait for the database.
+	IsStartupPingEnabled bool `env:"POSTGRES_STARTUP_PING" envDoc:"Ping during Fx startup."`
+
+	// StatementCacheCapacity sets the prepared statement cache size.
+	// Nil preserves the pgx setting. Zero disables the cache.
+	StatementCacheCapacity *int `env:"POSTGRES_STATEMENT_CACHE_CAPACITY" envDoc:"Statement cache capacity per connection. Zero disables caching."`
+
+	// DescriptionCacheCapacity sets the query description cache size.
+	// Nil preserves the pgx setting. Zero disables the cache.
+	DescriptionCacheCapacity *int `env:"POSTGRES_DESCRIPTION_CACHE_CAPACITY" envDoc:"Description cache capacity per connection. Zero disables caching."`
+
+	// DefaultQueryExecMode selects the pgx execution mode. An empty value
+	// preserves the driver setting. Select a compatible mode when disabling
+	// caches, since an incompatible mode can fail at query time.
+	DefaultQueryExecMode string `env:"POSTGRES_DEFAULT_QUERY_EXEC_MODE" envDoc:"cache_statement, cache_describe, describe_exec, exec or simple_protocol."`
+
+	// Host accepts host, host:port or [IPv6]:port. An omitted port uses pgx defaults.
+	Host string `env:"POSTGRES_HOST" envDoc:"PostgreSQL host or host:port; omitted port uses pgx defaults."`
 
 	// Database is the PostgreSQL database name.
-	Database string `env:"POSTGRES_DATABASE,nonempty" envDoc:"PostgreSQL database name."`
+	Database string `env:"POSTGRES_DATABASE" envDoc:"PostgreSQL database name. Empty uses pgx defaults."`
 
-	// User is the PostgreSQL role. When empty, libpq selects its default.
+	// User is the PostgreSQL role. When empty, pgx selects its default.
 	User string `env:"POSTGRES_USER" envDoc:"PostgreSQL role; unset or empty uses PGUSER or the operating system user."`
 
-	// Password holds the application-supplied secret. When empty, libpq may use
-	// PGPASSWORD or .pgpass.
+	// Password overrides PGPASSWORD and .pgpass without entering the DSN.
+	// An empty value leaves credential selection to pgx.
 	Password secret.Secret `env:"POSTGRES_PASSWORD" envDoc:"PostgreSQL password; unset or empty allows PGPASSWORD or .pgpass."`
 
 	// AppName is reported as application_name in pg_stat_activity.
 	AppName string `env:"POSTGRES_APP_NAME" envDoc:"Application name reported in pg_stat_activity."`
 
-	// TLS configures libpq transport security.
+	// TLS configures PostgreSQL transport security.
 	TLS TLSConfig `env:"prefix=POSTGRES_TLS_"`
 
 	// Pool configures pgxpool sizing and connection lifetimes.
@@ -57,19 +63,23 @@ type Config struct {
 	// Timeouts configures connection timeouts.
 	Timeouts TimeoutConfig `env:"prefix=POSTGRES_TIMEOUTS_"`
 
-	// Breaker enables a per-connection circuit breaker; disabled by default.
+	// Ping controls checks requested through [Ping.WatchAvailability].
+	Ping PingConfig `env:"prefix=POSTGRES_PING_"`
+
+	// Breaker enables a per-pool circuit breaker; disabled by default.
 	Breaker BreakerConfig `env:"prefix=POSTGRES_BREAKER_"`
 }
 
-// TLSConfig holds the libpq TLS settings.
+// TLSConfig holds the PostgreSQL TLS settings.
 type TLSConfig struct {
-	// Mode is the libpq sslmode (disable/allow/prefer/require/verify-ca/
-	// verify-full). Empty leaves the libpq default ("prefer").
+	// Mode is the PostgreSQL sslmode (disable/allow/prefer/require/verify-ca/
+	// verify-full). Empty inherits pgx settings.
 	//
-	// SECURITY: "prefer"/"allow" fall back to unencrypted and never verify the
-	// server certificate; "require" encrypts but still does not verify it. Use
-	// "verify-full" with RootCert for MITM protection.
-	Mode string `env:"MODE" envDoc:"TLS mode: disable, allow, prefer, require, verify-ca or verify-full; unset uses the libpq default."`
+	// "allow" tries plaintext first. "prefer" tries TLS first and permits
+	// plaintext fallback. "require" mandates TLS and checks the certificate
+	// chain when a root CA is configured. Use "verify-full" with a trusted
+	// root CA to verify both the chain and the server name.
+	Mode string `env:"MODE" envDoc:"TLS mode: disable, allow, prefer, require, verify-ca or verify-full; unset uses the pgx default."`
 
 	// Cert is the path to the client certificate.
 	Cert string `env:"CERT" envDoc:"Path to the TLS client certificate."`
@@ -80,12 +90,14 @@ type TLSConfig struct {
 	// RootCert is the path to the trusted root certificate.
 	RootCert string `env:"ROOT_CERT" envDoc:"Path to the trusted TLS root certificate."`
 
-	// ServerName overrides the TLS server name used for verification.
+	// ServerName overrides the server name on every pgx TLS connection attempt.
 	ServerName string `env:"SERVER_NAME" envDoc:"TLS server name used for certificate verification."`
 }
 
 // PoolConfig holds pgxpool sizing and connection-lifecycle settings. Zero values
-// leave the pgxpool defaults in place.
+// preserve the driver settings. Validate limits before starting the pool.
+// A nonpositive effective health period or two negative connection minima
+// can cause a panic in a pgxpool background goroutine during operation.
 type PoolConfig struct {
 	// MaxConns is the maximum pool size.
 	MaxConns int32 `env:"MAX_CONNS" envDoc:"Maximum pool connections; zero keeps the pgxpool default."`
@@ -113,12 +125,15 @@ type PoolConfig struct {
 
 // TimeoutConfig holds connection timeouts.
 type TimeoutConfig struct {
-	// Connect bounds establishing a single connection. Zero leaves the pgx
-	// default.
+	// Connect bounds connection establishment per address. A nonzero value
+	// overrides connect_timeout from service files and PGCONNECT_TIMEOUT
+	// without rounding to seconds or retaining the inherited dial timeout.
+	// Zero preserves the pgx settings.
 	Connect time.Duration `env:"CONNECT" envDoc:"Connection establishment timeout; zero keeps the pgx default."`
 
 	// Statement is sent as the statement_timeout startup parameter in whole
-	// milliseconds. Zero sends nothing. PgBouncer in transaction pooling mode
+	// milliseconds. Sub-millisecond values truncate to zero. Zero sends nothing.
+	// PgBouncer in transaction pooling mode
 	// rejects or ignores startup parameters: leave it zero there and set the
 	// timeout on the server role instead.
 	Statement time.Duration `env:"STATEMENT" envDoc:"Statement timeout sent as a startup parameter; zero sends nothing. Leave zero behind PgBouncer transaction pooling."`
@@ -128,100 +143,71 @@ type TimeoutConfig struct {
 	LockWait time.Duration `env:"LOCK_WAIT" envDoc:"Lock wait timeout sent as a startup parameter; zero sends nothing. Leave zero behind PgBouncer transaction pooling."`
 }
 
-// Validate checks what the values mean, once a loader has supplied them: every
-// problem at once, not just the first, so a misconfigured deployment takes one
-// rollout to fix rather than one per mistake.
+// BreakerConfig controls the per-pool [Breaker]. See [Breaker] for how
+// operations increment, reset or preserve the failure count.
+type BreakerConfig struct {
+	// Failures is the threshold for opening the breaker. Zero disables it.
+	Failures int `env:"FAILURES" envDoc:"Consecutive failed operations that open the connection breaker; zero disables it."`
+
+	// OpenFor is how long the breaker refuses operations before it lets one
+	// probe through. It also bounds how long an unfinished probe holds its
+	// permit.
+	OpenFor time.Duration `env:"OPEN_FOR" envDoc:"How long an open breaker refuses operations before one probe; required when failures is set."`
+}
+
+// PingConfig sets the timing of each independent observation.
+type PingConfig struct {
+	Interval time.Duration `env:"INTERVAL" envDoc:"Delay before and between checks, default 10s."`
+	Timeout  time.Duration `env:"TIMEOUT" envDoc:"Deadline for one pool check, default 2s."`
+}
+
+// Validate checks the monitor and circuit breaker. pgx handles driver settings.
 func (cfg Config) Validate() error {
 	var errs validate.Errors
 
-	// These overlap the nonempty tags on purpose. A tag speaks to a deployment -
-	// it names the variable and fires before anything is built - while this
-	// speaks to any caller, including one that builds a Config in Go and never
-	// goes near a loader.
-	if len(strings.TrimSpace(cfg.Host)) == 0 {
-		errs.Addf("host is required")
-	} else if _, _, err := resolveEndpoint(cfg.Host); err != nil {
-		errs.Addf("invalid host: %w", err)
-	}
-
-	errs.Require(len(cfg.Database) != 0, "database is required")
-
-	errs.Require(cfg.Pool.MaxConns >= 0, "pool.max_conns must not be negative")
-	errs.Require(cfg.Pool.HealthPeriod >= 0, "pool.health_period must not be negative")
-	errs.Require(cfg.Pool.MinConns >= 0 || cfg.Pool.MinIdleConns >= 0, "pool.min_conns and pool.min_idle_conns must not both be negative")
-	errs.Require(cfg.Timeouts.Connect >= 0, "timeouts.connect must not be negative")
-	errs.Require(isMillisecondTimeout(cfg.Timeouts.Statement), "timeouts.statement must be zero or at least 1ms")
-	errs.Require(isMillisecondTimeout(cfg.Timeouts.LockWait), "timeouts.lock_wait must be zero or at least 1ms")
+	errs.Require(cfg.Ping.Interval >= 0, "ping.interval must not be negative")
+	errs.Require(cfg.Ping.Timeout >= 0, "ping.timeout must not be negative")
 	errs.Require(cfg.Breaker.Failures >= 0, "breaker.failures must not be negative")
 	errs.Require(cfg.Breaker.OpenFor >= 0, "breaker.open_for must not be negative")
-	errs.Require(cfg.Breaker.Failures == 0 || cfg.Breaker.OpenFor > 0, "breaker.open_for must be positive when breaker.failures is set")
+	errs.Require(
+		cfg.Breaker.Failures == 0 || cfg.Breaker.OpenFor > 0,
+		"breaker.open_for must be positive when breaker.failures is set",
+	)
 
 	return errs.Err()
 }
 
-// resolveEndpoint parses a "host" or "host:port" endpoint. A port in the string
-// wins; when absent, 5432 applies. A bracketed IPv6 ("[::1]:5433") carries a
-// port; a bare IPv6 ("::1") uses the default port.
-func resolveEndpoint(endpoint string) (string, uint16, error) {
-	endpoint = strings.TrimSpace(endpoint)
-	if len(endpoint) == 0 {
-		return "", 0, errors.New("empty host/endpoint")
-	}
-
-	if !strings.Contains(endpoint, ":") {
-		return endpoint, defaultPostgresPort, nil
-	}
-
-	if net.ParseIP(endpoint) != nil {
-		return endpoint, defaultPostgresPort, nil
-	}
-
-	host, port, err := net.SplitHostPort(endpoint)
-	if err != nil {
-		return "", 0, fmt.Errorf("invalid endpoint %q: %w", endpoint, err)
-	}
-
-	if len(host) == 0 {
-		return "", 0, fmt.Errorf("missing host in %q", endpoint)
-	}
-
-	parsed, perr := strconv.ParseUint(port, 10, 16)
-	if perr != nil {
-		return "", 0, fmt.Errorf("parse port in %q: %w", endpoint, perr)
-	}
-
-	return host, uint16(parsed), nil
-}
-
-// poolConfig builds a *pgxpool.Config from cfg and the runtime opts. The
-// password is set on the connection config directly, never placed in the DSN.
 func (cfg Config) poolConfig(opts *options) (*pgxpool.Config, error) {
+	var parts []string
 
-	host, port, err := resolveEndpoint(cfg.Host)
-	if err != nil {
-		return nil, err
+	if host := strings.TrimSpace(cfg.Host); len(host) != 0 {
+		if strings.Contains(host, ":") && net.ParseIP(host) == nil {
+			h, port, err := net.SplitHostPort(host)
+			if err != nil {
+				return nil, err
+			}
+
+			host = h
+			parts = append(parts, "port="+quoteDSN(port))
+		}
+
+		parts = append(parts, "host="+quoteDSN(host))
 	}
 
-	parts := []string{
-		"host=" + quoteDSN(host),
-		"port=" + strconv.FormatUint(uint64(port), 10),
-		"dbname=" + quoteDSN(cfg.Database),
+	if len(cfg.Database) != 0 {
+		parts = append(parts, "dbname="+quoteDSN(cfg.Database))
 	}
 
-	// Resolve passfile credentials using the final database and user.
+	if len(cfg.DefaultQueryExecMode) != 0 {
+		parts = append(parts, "default_query_exec_mode="+quoteDSN(cfg.DefaultQueryExecMode))
+	}
+
 	if len(cfg.User) != 0 {
 		parts = append(parts, "user="+quoteDSN(cfg.User))
 	}
 
 	if opts.isTLSOverride {
-		parts = append(
-			parts,
-			"sslmode=disable",
-			"sslnegotiation=postgres",
-			"sslrootcert=''",
-			"sslcert=''",
-			"sslkey=''",
-		)
+		parts = append(parts, "sslmode=disable", "sslnegotiation=postgres", "sslrootcert=''", "sslcert=''", "sslkey=''")
 	} else {
 		if len(cfg.TLS.Mode) != 0 {
 			parts = append(parts, "sslmode="+quoteDSN(cfg.TLS.Mode))
@@ -238,7 +224,10 @@ func (cfg Config) poolConfig(opts *options) (*pgxpool.Config, error) {
 		if len(cfg.TLS.RootCert) != 0 {
 			parts = append(parts, "sslrootcert="+quoteDSN(cfg.TLS.RootCert))
 		}
+	}
 
+	if cfg.Timeouts.Connect != 0 {
+		parts = append(parts, "connect_timeout=0")
 	}
 
 	poolCfg, err := pgxpool.ParseConfig(strings.Join(parts, " "))
@@ -246,55 +235,62 @@ func (cfg Config) poolConfig(opts *options) (*pgxpool.Config, error) {
 		return nil, err
 	}
 
-	// Explicit passwords override environment and passfile credentials without
-	// being included in the connection string.
 	if password := cfg.Password.Reveal(); len(password) != 0 {
 		poolCfg.ConnConfig.Password = password
 	}
 
-	if cfg.Timeouts.Connect > 0 {
+	if cfg.Timeouts.Connect != 0 {
 		poolCfg.ConnConfig.ConnectTimeout = cfg.Timeouts.Connect
 	}
 
-	if len(cfg.TLS.ServerName) != 0 && poolCfg.ConnConfig.TLSConfig != nil {
-		poolCfg.ConnConfig.TLSConfig = poolCfg.ConnConfig.TLSConfig.Clone()
-		poolCfg.ConnConfig.TLSConfig.ServerName = cfg.TLS.ServerName
+	if name := cfg.TLS.ServerName; len(name) != 0 {
+		conn := poolCfg.ConnConfig
+		conn.TLSConfig = withServerName(conn.TLSConfig, name)
+		for _, fallback := range conn.Fallbacks {
+			fallback.TLSConfig = withServerName(fallback.TLSConfig, name)
+		}
 	}
 
 	if len(cfg.AppName) != 0 {
 		setRuntimeParam(poolCfg.ConnConfig, "application_name", cfg.AppName)
 	}
 
-	if cfg.Timeouts.Statement > 0 {
-		setRuntimeParam(poolCfg.ConnConfig, "statement_timeout", strconv.FormatInt(cfg.Timeouts.Statement.Milliseconds(), 10))
+	if cfg.Timeouts.Statement != 0 {
+		setRuntimeParam(
+			poolCfg.ConnConfig,
+			"statement_timeout",
+			strconv.FormatInt(cfg.Timeouts.Statement.Milliseconds(), 10),
+		)
 	}
 
-	if cfg.Timeouts.LockWait > 0 {
+	if cfg.Timeouts.LockWait != 0 {
 		setRuntimeParam(poolCfg.ConnConfig, "lock_timeout", strconv.FormatInt(cfg.Timeouts.LockWait.Milliseconds(), 10))
 	}
 
 	applyPoolLimits(poolCfg, cfg.Pool)
 
-	if tracer := opts.buildTracer(); tracer != nil {
-		poolCfg.ConnConfig.Tracer = tracer
+	if cfg.StatementCacheCapacity != nil {
+		poolCfg.ConnConfig.StatementCacheCapacity = *cfg.StatementCacheCapacity
+	}
+
+	if cfg.DescriptionCacheCapacity != nil {
+		poolCfg.ConnConfig.DescriptionCacheCapacity = *cfg.DescriptionCacheCapacity
 	}
 
 	for _, apply := range opts.poolOptions {
 		apply(poolCfg)
+		if poolCfg.ConnConfig == nil {
+			return nil, errors.New("pool requires a connection config")
+		}
+	}
+
+	if tracer := opts.buildTracer(); tracer != nil {
+		poolCfg.ConnConfig.Tracer = tracer
 	}
 
 	if opts.isTLSOverride {
 		poolCfg.ConnConfig.TLSConfig = opts.tlsConfig
 		poolCfg.ConnConfig.Fallbacks = nil
-	}
-
-	// Service-file defaults can also supply pool settings. Check the effective
-	// values before pgxpool starts its background health worker.
-	if poolCfg.HealthCheckPeriod <= 0 {
-		return nil, errors.New("effective pool.health_period must be positive")
-	}
-	if poolCfg.MinConns < 0 && poolCfg.MinIdleConns < 0 {
-		return nil, errors.New("effective pool.min_conns and pool.min_idle_conns must not both be negative")
 	}
 
 	wrapConnectHooks(poolCfg)
@@ -332,21 +328,22 @@ func applyPoolLimits(poolCfg *pgxpool.Config, pool PoolConfig) {
 	}
 }
 
-// quoteDSN wraps a libpq connection-string value in single quotes, escaping
-// backslashes and single quotes, so values with spaces or special characters
-// (e.g. SSL file paths) survive keyword/value parsing.
+func withServerName(cfg *tls.Config, name string) *tls.Config {
+	if cfg == nil {
+		return nil
+	}
+
+	clone := cfg.Clone()
+	clone.ServerName = name
+
+	return clone
+}
+
 func quoteDSN(value string) string {
 	value = strings.ReplaceAll(value, `\`, `\\`)
 	value = strings.ReplaceAll(value, `'`, `\'`)
 
 	return "'" + value + "'"
-}
-
-// isMillisecondTimeout accepts zero (not sent) or a duration that survives the
-// conversion to whole milliseconds; a positive sub-millisecond value would
-// silently become zero and disable the server timeout.
-func isMillisecondTimeout(timeout time.Duration) bool {
-	return timeout == 0 || timeout >= time.Millisecond
 }
 
 func setRuntimeParam(cfg *pgx.ConnConfig, key, value string) {

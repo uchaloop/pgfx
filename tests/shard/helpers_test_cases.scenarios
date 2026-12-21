@@ -1,21 +1,15 @@
-Feature: Shard traversal with a limit on concurrent handlers
+Feature: Routed reads and writes
 
-  Scenario: With a limit of two, the third handler waits for a slot
-    Given the current layout contains shards a, b, c and d
-    When Router.Each runs with a limit of two and the first two handlers wait for permission to proceed
-    Then the third handler waits until one of them finishes
-    When the handlers are allowed to finish
-    Then at most two handlers run concurrently for the rest of the traversal
+  # TestFetchUnavailable
+  Scenario: No connection accepts a read
+    Given the only pool on the source shard has an open breaker
+    When the caller requests an optional value, a page or a cursor
+    Then each call reports ErrShardUnavailable and returns zero values
+    And the optional read preserves ErrBreakerOpen
 
-  Scenario: A successful traversal processes each shard exactly once
-    Given the current layout contains shards a, b, c and d
-    When Router.Each runs with a limit of two and all handlers succeed
-    Then the traversal returns nil
-    And the handler runs exactly once for each of shards a, b, c and d in any order
-
-  Scenario: Traversal waits for the last handler to finish
-    Given a traversal of four shards is running with a limit of two
-    And three handlers have succeeded and the fourth is still running
-    Then Router.Each has not yet returned
-    When the fourth handler succeeds
-    Then Router.Each returns nil
+  # TestExecUnavailable
+  Scenario: Both destinations refuse a migrating write
+    Given a migrating bucket with open breakers on its source and target
+    When Exec attempts a write
+    Then the source and target results report ErrShardUnavailable in that order
+    And the combined error matches ErrShardUnavailable

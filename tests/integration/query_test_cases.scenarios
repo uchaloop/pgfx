@@ -1,0 +1,13 @@
+Feature: PostgreSQL query results
+
+  # TestFetchOptionalRowPostgres
+  Scenario: Optional rows in PostgreSQL
+    Given a query with a variable number of matches
+    When the application calls FetchOptionalRow
+    Then zero matches produce nil and multiple matches produce pgx.ErrTooManyRows
+
+  # TestPingSQLStateNamedPools
+  Scenario: Named monitors
+    Given a default pool and a named replica
+    When the monitors check their pools
+    Then each monitor reports the state of its own pool

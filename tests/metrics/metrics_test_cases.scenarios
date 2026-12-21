@@ -1,0 +1,73 @@
+Feature: Query metrics
+
+  # TestQueryName
+  Scenario: Context labels
+    Given an unnamed context
+    When a child receives the name orders.get_by_id
+    Then the child reports the name and the original remains unnamed
+
+  # TestQueryKindLabels
+  Scenario: Stable operation labels
+    Given query, batch, copy and unknown kinds
+    When the caller formats the kind
+    Then known kinds have their documented labels and unknown values share the fallback label
+
+  # TestMetricsTracerOmitsSQLByDefault
+  Scenario: Safe default
+    Given a named statement with metrics enabled
+    When it completes with three affected rows and an error
+    Then one observation contains the name, row count, error and nonnegative duration with no SQL
+
+  # TestMetricsTracerBatchIsOneObservation
+  Scenario: Batch aggregation
+    Given a named batch with several statements
+    When it completes successfully
+    Then one batch observation reports five affected rows and omits SQL
+
+  # TestMetricsTracerBatchKeepsStatementError
+  Scenario: Preserve a statement error
+    Given a statement failed
+    When the batch ends without another error
+    Then the observation includes the statement error
+
+  # TestMetricsTracerBatchEndErrorWins
+  Scenario: Prefer the final error
+    Given a statement failed
+    When the batch ends with a different error
+    Then the observation includes the final error
+
+  # TestMetricsTracerBatchIncludesSQLWhenEnabled
+  Scenario: Batch SQL
+    Given SQL capture is enabled
+    When a batch completes
+    Then the observation contains the joined statements
+
+  # TestMetricsTracerBatchEndIsIdempotent
+  Scenario: One completion
+    Given a completed batch
+    When duplicate completion and late query events arrive
+    Then no second observation is sent and the completed result stays unchanged
+
+  # TestMetricsTracerConcurrentBatches
+  Scenario: Isolate concurrent batches
+    Given twenty concurrent batches
+    When all complete
+    Then each observation contains only its own values
+
+  # TestMetricsTracerCopyFrom
+  Scenario: Bulk copy
+    Given a named copy operation
+    When the driver reports seven rows and an error
+    Then the metric identifies copy_from, name, count and error without SQL
+
+  # TestMetricsTracerIgnoresEndsWithoutStart
+  Scenario: Unmatched events
+    Given no corresponding start event
+    When completion callbacks arrive
+    Then the observer receives nothing
+
+  # TestMetricsTracerComposesWithSpans
+  Scenario: Compose with tracing
+    Given metrics and tracing are enabled
+    When batch and copy operations finish
+    Then both spans and metrics are produced with the expected names and row counts

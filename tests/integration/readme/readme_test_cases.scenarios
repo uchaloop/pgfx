@@ -1,0 +1,13 @@
+Feature: README examples and navigation
+
+  # TestReadmeExamples
+  Scenario: Build the documented Go examples
+    Given the README and the published confx dependency from the integration module
+    When the quick start, product package and pool test are compiled against local pgfx
+    Then all examples compile without dependency updates
+
+  # TestReadmeLinks
+  Scenario: Resolve local links
+    Given the README links outside code blocks
+    When local files and heading anchors are resolved from the repository root
+    Then each target exists

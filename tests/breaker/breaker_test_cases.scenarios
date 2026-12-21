@@ -57,16 +57,43 @@ Feature: Controlling access to a connection with Breaker
     When the new owner reports success
     Then an independent operation gets a permit
 
-  # TestAttemptDoneTwice, TestAttemptReleaseOnce
+  # TestAttemptDoneTwice
   Scenario: Only the first completion counts for each permit
     Given the threshold is two and an operation has a permit
     When a connection failure is reported twice for the same permit
     Then the next operation gets a permit
     And its own connection failure reaches the threshold
+    And the repeated completion does not unwrap the error again
 
-  # TestAttemptCtxAfterDone, TestAttemptNested, TestStateTracerSkipsAttemptEvents
+  # TestAttemptReleaseOnce
+  Scenario: Releasing a permit prevents later classification
+    Given a breaker that opens on the first failure
+    When Release precedes Done
+    Then Done leaves the error untouched and the breaker closed
+    And releasing a different permit after Done cannot undo its failure
+
+  # TestAttemptReleaseDuringDone
+  Scenario: Release can finish an attempt while Done is classifying
+    Given a connection error whose Unwrap is blocked
+    When Release finishes before Unwrap returns
+    Then the late failure does not open the breaker
+
+  # TestAttemptNested
+  Scenario: A nested attempt skips classification
+    Given a breaker that opens after two failures
+    When the nested and outer attempts report the same failure
+    Then only the outer attempt inspects the error
+    And a separate failure opens the breaker
+
+  # TestAttemptCtxAfterDone, TestStateTracerSkipsAttemptEvents
   Scenario: The outer operation accounts for a nested operation on the same connection
     Given the threshold is one and the outer operation has a permit
     When a nested operation using its context fails and the outer operation succeeds
     Then a new operation using the old context gets its own permit
     And a failure in this new operation opens the breaker
+
+  # TestRowCountResetsFailures
+  Scenario: Cardinality proves the server answered
+    Given a breaker with threshold two
+    When ErrNoRows or ErrTooManyRows separates two closed-pool failures
+    Then the next request still receives a permit

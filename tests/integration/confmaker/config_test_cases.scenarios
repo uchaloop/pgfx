@@ -1,0 +1,59 @@
+Feature: Load pgfx.Config with confmaker
+
+  # TestConfigManifest
+  Scenario Outline: The manifest lists the effective environment key for every registered field
+    Given Config has the registration <registration>
+    When the application requests the manifest without loading environment variables
+    Then each of the 28 fields has a description and an effective key with the prefix <prefix>
+    And Password is marked secret and Host and Database are optional
+
+    Examples:
+      | registration                 | prefix            |
+      | unnamed                      | POSTGRES_         |
+      | replica                      | REPLICA_POSTGRES_ |
+      | postgres with WithPrefix("") | POSTGRES_         |
+
+  # TestConfigLoadEnv
+  Scenario: Load top-level and nested settings from the environment
+    Given the environment contains POSTGRES_HOST=db:6543, POSTGRES_DATABASE=app, POSTGRES_USER=reader, and POSTGRES_APP_NAME=orders
+    And a test POSTGRES_PASSWORD is set and POSTGRES_TLS_MODE=require
+    And POSTGRES_POOL_MAX_CONNS=12, POSTGRES_TIMEOUTS_CONNECT=1500ms, POSTGRES_BREAKER_FAILURES=2, and POSTGRES_BREAKER_OPEN_FOR=5s
+    When confmaker loads the unnamed Config
+    Then Host, Database, User, and AppName match the supplied strings and Password contains the supplied secret
+    And TLS.Mode is require, Pool.MaxConns is 12, and Timeouts.Connect is 1500ms
+    And Breaker.Failures is 2 and Breaker.OpenFor is 5s
+
+  # TestConfigNamedEnv
+  Scenario Outline: Loading uses the keys for the selected registration
+    Given POSTGRES_HOST=base and REPLICA_POSTGRES_HOST=replica
+    And the corresponding DATABASE keys are set for both prefixes
+    When confmaker loads <registration>
+    Then Config.Host is <host>
+
+    Examples:
+      | registration                | host    |
+      | replica                     | replica |
+      | replica with WithPrefix("") | base    |
+
+  # TestConfigInvalidEnv
+  Scenario Outline: The loader rejects invalid input
+    Given an environment with no explicit Host or Database
+    When the loader reads the environment with <change>
+    Then loading fails
+
+    Examples:
+      | change                                          |
+      | POSTGRES_POOL_MAX_CONNS=many                    |
+      | POSTGRES_TIMEOUTS_CONNECT=soon                  |
+
+  # TestDriverDefaults
+  Scenario: Omitted connection settings use pgx defaults
+    Given PGHOST, PGPORT and PGDATABASE are set
+    When the application builds a pool configuration from an empty Config
+    Then pgx supplies the host, port and database
+
+  # TestExecutionSettingsFromEnv
+  Scenario: Load execution settings
+    Given startup ping, exec mode and cache capacities 0 and 17
+    When confmaker loads the configuration
+    Then explicit zero is retained and the description cache capacity reaches pgx

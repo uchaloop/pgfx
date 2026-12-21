@@ -1,0 +1,93 @@
+Feature: Typed queries
+
+  # TestTxFetchLists, TestFetchValuesPreservesQueryInputs
+  Scenario Outline: Fetch all rows in the order returned
+    Given a query with two arguments returns two rows
+    When the application calls <method> with the original context, SQL, and arguments
+    Then the transaction receives exactly one query with the same context, SQL, and arguments in the same order
+    And the result contains <values> in the order returned, with no error
+    And the result set is closed
+
+    Examples:
+      | method         | values                                                   |
+      | FetchRows(tx)   | structs with fields populated according to their db tags |
+      | FetchValues(tx) | values from the single column                            |
+
+  # TestFetchListsEmptyResult
+  Scenario: A successful query with no rows returns a non-nil empty slice
+    Given a query succeeds and returns no rows
+    When the application reads all values
+    Then the result is a non-nil slice of length zero
+    And there is no error and the result set is closed
+
+  # TestTxFetchRowCardinality, TestTxFetchValueUsesNativeTransaction
+  Scenario Outline: A strict fetch requires exactly one row
+    Given a query successfully opens a result set containing <count> rows
+    When the application requests exactly one row
+    Then it receives <result>
+    And the result set is closed
+
+    Examples:
+      | count | result                                                                    |
+      | 0     | the zero value and an error matching both pgx.ErrNoRows and sql.ErrNoRows |
+      | 1     | the decoded struct or scalar with no error                                |
+      | 2     | the zero value and pgx.ErrTooManyRows                                     |
+
+  # TestCollectPropagatesQueryError
+  Scenario Outline: An immediate query error reaches the caller
+    Given a query immediately returns error E
+    When the application calls <method>
+    Then the application receives <value> and the original error E
+
+    Examples:
+      | method         | value          |
+      | FetchValues(tx) | nil            |
+      | FetchValue(tx)  | the zero value |
+
+  # TestCollectClosesRowsOnScanError
+  Scenario: Close rows on the first scan error
+    Given a result set with one row that fails to decode
+    When FetchValues scans the row
+    Then the original error is returned and the result set is closed
+
+  # TestFetchValuesDiscardsPartialResult
+  Scenario Outline: An error after the first row discards the partial list
+    Given the first row has been decoded successfully
+    When error E occurs while <stage>
+    Then the method returns nil and error E
+    And the result set is closed
+
+    Examples:
+      | stage                   |
+      | decoding the second row |
+      | finishing row iteration |
+
+  # TestExecOne
+  Scenario: Exactly one affected row
+    Given a DELETE with a bound ID
+    When ExecOne executes the statement once
+    Then zero, one and two rows yield ErrNoRows, nil and ErrTooManyRows respectively and execution errors propagate
+
+  # TestEscapeLike
+  Scenario: Literal LIKE patterns
+    Given a search term containing wildcard and escape characters
+    When EscapeLike builds a literal pattern
+    Then percent, underscore and backslash are escaped
+
+  # TestFetchValueCardinality
+  Scenario: Scalar reads require one row
+    Given a scalar query returning zero, one or two rows
+    When FetchValue reads the result
+    Then the result set closes and only one row yields its value, otherwise the result is zero with ErrNoRows or ErrTooManyRows
+
+  # TestExec
+  Scenario: Discard the command tag
+    Given an executor returning a command tag and an optional error
+    When Exec forwards the context, SQL and arguments
+    Then one call returns only the original error or nil
+
+  # TestFetchTerminalError
+  Scenario: Strict reads preserve the native result on a terminal error
+    Given one successfully decoded row
+    When iteration ends with a cancellation error
+    Then FetchRow and FetchValue return the decoded value and the error and close the rows

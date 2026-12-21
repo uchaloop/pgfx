@@ -5,45 +5,29 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/uchaloop/validate"
+)
+
+var _ validate.Validator = LayoutConfig{}
+
+const (
+	reservedChars = ":|>;,"
+	maxBuckets    = 1 << 20
+	maxShards     = 1<<16 - 1
 )
 
 // ErrLayout reports an invalid layout, a bucket outside the layout, or a
 // forbidden transition between layouts.
 var ErrLayout = errors.New("invalid shard layout")
 
-// reservedChars separate the parts of the text forms and may not appear in
-// shard or connection names.
-const reservedChars = ":|>;,"
-
 // NodeSpec is the composition of one shard: its name, the pgfx connection name
-// of its master and the connection names of its replicas. Its text form is
-// "shard:master|replica-1|replica-2".
+// of its primary and the connection names of its replicas. Its text form is
+// "shard:primary|replica-1|replica-2".
 type NodeSpec struct {
 	Shard    string
-	Master   string
+	Primary  string
 	Replicas []string
-}
-
-// MarshalText implements encoding.TextMarshaler.
-func (n NodeSpec) MarshalText() ([]byte, error) {
-	return []byte(n.Shard + ":" + strings.Join(append([]string{n.Master}, n.Replicas...), "|")), nil
-}
-
-// UnmarshalText implements encoding.TextUnmarshaler.
-func (n *NodeSpec) UnmarshalText(text []byte) error {
-	shard, members, isOK := strings.Cut(string(text), ":")
-	if !isOK || len(shard) == 0 || len(members) == 0 {
-		return fmt.Errorf("invalid shard node %q: want shard:master|replica", text)
-	}
-
-	connections := strings.Split(members, "|")
-	if len(connections[0]) == 0 {
-		return fmt.Errorf("invalid shard node %q: empty master", text)
-	}
-
-	*n = NodeSpec{Shard: shard, Master: connections[0], Replicas: connections[1:]}
-
-	return nil
 }
 
 // RangeSpec assigns buckets to a shard. With a Target the buckets are migrating
@@ -55,29 +39,237 @@ type RangeSpec struct {
 	Buckets BucketSet
 }
 
+// LayoutConfig declares SHARDS_* keys for an unnamed confmaker v3 registration.
+// A layout supports up to 1,048,576 buckets and 65,535 shards.
+// Ranges must cover every bucket exactly once, including during migration.
+// Nodes and ranges are JSON arrays of strings decoded by [NodeSpec.UnmarshalText]
+// and [RangeSpec.UnmarshalText]. For example, in a shell:
+//
+//	export SHARDS_VERSION=7
+//	export SHARDS_BUCKETS=4
+//	export SHARDS_NODES='["a:a-primary|a-replica","b:b-primary"]'
+//	export SHARDS_RANGES='["a:0-1","a>b:2","b:3"]'
+type LayoutConfig struct {
+	// Version increases with every published layout; Router.Update refuses an
+	// equal or lower version.
+	Version int64 `json:"version" yaml:"version" env:"SHARDS_VERSION" envDoc:"Layout version; must grow with every published layout."`
+
+	// Buckets is fixed at creation and must be between 1 and 1,048,576.
+	Buckets int `json:"buckets" yaml:"buckets" env:"SHARDS_BUCKETS" envDoc:"Number of buckets; never changes once data is written."`
+
+	// Nodes lists up to 65,535 shards and their connections.
+	Nodes []NodeSpec `json:"nodes" yaml:"nodes" env:"SHARDS_NODES" envDoc:"JSON array of shard:primary|replica strings."`
+
+	// Ranges assigns every bucket to a shard, or to a source and a target.
+	Ranges []RangeSpec `json:"ranges" yaml:"ranges" env:"SHARDS_RANGES" envDoc:"JSON array of shard:buckets or source>target:buckets strings."`
+}
+
+type placement struct {
+	source string
+	target string
+}
+
+type shardID uint16
+
+type bucketPlacement struct {
+	source shardID
+	target shardID
+}
+
+// Layout is an immutable, validated layout.
+type Layout struct {
+	version    int64
+	nodes      []NodeSpec
+	placements []bucketPlacement
+}
+
+// MakeLayout checks size limits before allocating the placement table.
+// It checks nodes in shard name order and joins failures under ErrLayout.
+// Coverage checks run only when all sources exist and ranges fit the table.
+// An invalid migration target does not prevent gap and overlap checks.
+func MakeLayout(cfg LayoutConfig) (*Layout, error) {
+	var problems []error
+
+	if cfg.Buckets < 1 || cfg.Buckets > maxBuckets {
+		return nil, fmt.Errorf(
+			"%w: buckets must be positive and at most %d, got %d",
+			ErrLayout,
+			maxBuckets,
+			cfg.Buckets,
+		)
+	}
+
+	if len(cfg.Nodes) > maxShards {
+		return nil, fmt.Errorf("%w: at most %d shards allowed", ErrLayout, maxShards)
+	}
+
+	nodes := slices.Clone(cfg.Nodes)
+	slices.SortFunc(nodes, func(a, b NodeSpec) int { return strings.Compare(a.Shard, b.Shard) })
+
+	ids := make(map[string]shardID, len(nodes))
+	owners := make(map[string]string)
+
+	for index, node := range nodes {
+		if len(node.Shard) == 0 {
+			problems = append(problems, errors.New("empty shard name"))
+		}
+
+		problems = append(problems, checkName(node.Shard))
+
+		if _, isRepeated := ids[node.Shard]; isRepeated {
+			problems = append(problems, fmt.Errorf("shard %s is repeated", node.Shard))
+
+			continue
+		}
+
+		nodes[index].Replicas = slices.Clone(node.Replicas)
+		ids[node.Shard] = shardID(index + 1)
+
+		for i, connection := range append([]string{node.Primary}, node.Replicas...) {
+			if len(connection) == 0 {
+				if i == 0 {
+					problems = append(problems, fmt.Errorf("shard %s has no primary", node.Shard))
+				} else {
+					problems = append(
+						problems,
+						fmt.Errorf("shard %s has an empty replica name at position %d", node.Shard, i),
+					)
+				}
+
+				continue
+			}
+
+			problems = append(problems, checkName(connection))
+
+			switch owner, isUsed := owners[connection]; {
+			case !isUsed:
+				owners[connection] = node.Shard
+			case owner == node.Shard:
+				problems = append(problems, fmt.Errorf("shard %s lists connection %s twice", node.Shard, connection))
+			default:
+				problems = append(problems, fmt.Errorf(
+					"connection %s is used by shards %s and %s",
+					connection,
+					owner,
+					node.Shard,
+				))
+			}
+		}
+	}
+
+	canPlace := true
+	for _, spec := range cfg.Ranges {
+		issues, ok := checkRange(spec, ids, cfg.Buckets)
+		problems = append(problems, issues...)
+		canPlace = canPlace && ok
+	}
+
+	if !canPlace {
+		return nil, fmt.Errorf("%w: %w", ErrLayout, errors.Join(problems...))
+	}
+
+	placements := make([]bucketPlacement, cfg.Buckets)
+	for _, spec := range cfg.Ranges {
+		entry := bucketPlacement{source: ids[spec.Shard], target: ids[spec.Target]}
+
+		var overlaps []BucketRange
+
+		for _, bucketRange := range spec.Buckets.ranges {
+			for bucket := bucketRange.From; bucket <= bucketRange.To; bucket++ {
+				if placements[bucket].source != 0 {
+					overlaps = addRange(overlaps, bucket)
+
+					continue
+				}
+
+				placements[bucket] = entry
+			}
+		}
+
+		if len(overlaps) != 0 {
+			problems = append(
+				problems,
+				fmt.Errorf(
+					"range %s: buckets %s overlap another range",
+					spec.description(),
+					BucketSet{ranges: overlaps},
+				),
+			)
+		}
+	}
+
+	var gaps []BucketRange
+
+	for bucket, place := range placements {
+		if place.source == 0 {
+			gaps = addRange(gaps, bucket)
+		}
+	}
+
+	if len(gaps) != 0 {
+		problems = append(problems, fmt.Errorf("buckets %s are not assigned to a shard", BucketSet{ranges: gaps}))
+	}
+
+	if err := errors.Join(problems...); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrLayout, err)
+	}
+
+	return &Layout{
+		version:    cfg.Version,
+		nodes:      nodes,
+		placements: placements,
+	}, nil
+}
+
+// MarshalText implements encoding.TextMarshaler.
+func (n NodeSpec) MarshalText() ([]byte, error) {
+	return []byte(n.Shard + ":" + strings.Join(append([]string{n.Primary}, n.Replicas...), "|")), nil
+}
+
+// UnmarshalText implements encoding.TextUnmarshaler.
+func (n *NodeSpec) UnmarshalText(text []byte) error {
+	shard, members, ok := strings.Cut(string(text), ":")
+	if !ok || len(shard) == 0 || len(members) == 0 {
+		return fmt.Errorf("invalid shard node %q: want shard:primary|replica", text)
+	}
+
+	connections := strings.Split(members, "|")
+	if len(connections[0]) == 0 {
+		return fmt.Errorf("invalid shard node %q: empty primary", text)
+	}
+
+	*n = NodeSpec{Shard: shard, Primary: connections[0], Replicas: connections[1:]}
+
+	return nil
+}
+
 // MarshalText implements encoding.TextMarshaler.
 func (r RangeSpec) MarshalText() ([]byte, error) {
+	return []byte(r.description()), nil
+}
+
+func (r RangeSpec) description() string {
 	owner := r.Shard
 	if len(r.Target) != 0 {
 		owner += ">" + r.Target
 	}
 
-	return []byte(owner + ":" + r.Buckets.String()), nil
+	return owner + ":" + r.Buckets.String()
 }
 
 // UnmarshalText implements encoding.TextUnmarshaler.
 func (r *RangeSpec) UnmarshalText(text []byte) error {
-	owner, bucketsText, isOK := strings.Cut(string(text), ":")
-	if !isOK || len(strings.TrimSpace(bucketsText)) == 0 {
+	owner, bucketsText, ok := strings.Cut(string(text), ":")
+	if !ok || len(strings.TrimSpace(bucketsText)) == 0 {
 		return fmt.Errorf("invalid bucket range %q: want shard:buckets", text)
 	}
 
-	shard, target, isMigrating := strings.Cut(owner, ">")
+	shard, target, isMigrationSpecified := strings.Cut(owner, ">")
 	if len(shard) == 0 {
 		return fmt.Errorf("invalid bucket range %q: empty shard", text)
 	}
 
-	if isMigrating && len(target) == 0 {
+	if isMigrationSpecified && len(target) == 0 {
 		return fmt.Errorf("invalid bucket range %q: empty migration target", text)
 	}
 
@@ -91,147 +283,14 @@ func (r *RangeSpec) UnmarshalText(text []byte) error {
 	return nil
 }
 
-// LayoutConfig declares SHARDS_* keys for an unnamed confmaker v3 registration.
-// Nodes and ranges are JSON arrays of strings decoded by [NodeSpec.UnmarshalText]
-// and [RangeSpec.UnmarshalText]. For example, in a shell:
-//
-//	export SHARDS_VERSION=7
-//	export SHARDS_BUCKETS=4
-//	export SHARDS_NODES='["a:a-master|a-replica","b:b-master"]'
-//	export SHARDS_RANGES='["a:0-1","a>b:2","b:3"]'
-type LayoutConfig struct {
-	// Version increases with every published layout; Router.Update refuses an
-	// older one.
-	Version int64 `json:"version" yaml:"version" env:"SHARDS_VERSION" envDoc:"Layout version; must grow with every published layout."`
-
-	// Buckets is the number of buckets and never changes.
-	Buckets int `json:"buckets" yaml:"buckets" env:"SHARDS_BUCKETS" envDoc:"Number of buckets; never changes once data is written."`
-
-	// Nodes lists every shard and its connections.
-	Nodes []NodeSpec `json:"nodes" yaml:"nodes" env:"SHARDS_NODES" envDoc:"JSON array of shard:master|replica strings."`
-
-	// Ranges assigns every bucket to a shard, or to a source and a target.
-	Ranges []RangeSpec `json:"ranges" yaml:"ranges" env:"SHARDS_RANGES" envDoc:"JSON array of shard:buckets or source>target:buckets strings."`
-}
-
 // Validate runs the same checks as MakeLayout, so a loader can reject a bad
 // layout together with the rest of the configuration.
 func (c LayoutConfig) Validate() error {
-	_, err := MakeLayout(c)
-
-	return err
-}
-
-// placement is where one bucket lives: its source shard and, while migrating,
-// its target shard.
-type placement struct {
-	source string
-	target string
-}
-
-// Layout is an immutable, validated layout.
-type Layout struct {
-	version    int64
-	nodes      map[string]NodeSpec
-	shards     []string
-	placements []placement
-}
-
-// MakeLayout validates cfg and returns an immutable layout. Every problem is
-// reported at once in an error matching ErrLayout: bucket ranges that leave
-// gaps, overlap or fall outside the bucket count; ranges naming unknown shards
-// or migrating a shard to itself; shards without a master or listed twice; a
-// connection used twice; reserved characters (: | > ; ,) in names.
-func MakeLayout(cfg LayoutConfig) (*Layout, error) {
-	var problems []error
-
-	if cfg.Buckets < 1 {
-		return nil, fmt.Errorf("%w: buckets must be positive, got %d", ErrLayout, cfg.Buckets)
+	if _, err := MakeLayout(c); err != nil {
+		return err
 	}
 
-	nodes := make(map[string]NodeSpec, len(cfg.Nodes))
-	owners := make(map[string]string)
-
-	for _, node := range cfg.Nodes {
-		problems = append(problems, checkName(node.Shard))
-
-		if _, isRepeated := nodes[node.Shard]; isRepeated {
-			problems = append(problems, fmt.Errorf("shard %s is repeated", node.Shard))
-
-			continue
-		}
-
-		if len(node.Master) == 0 {
-			problems = append(problems, fmt.Errorf("shard %s has no master", node.Shard))
-		}
-
-		node.Replicas = slices.Clone(node.Replicas)
-		nodes[node.Shard] = node
-
-		for _, connection := range append([]string{node.Master}, node.Replicas...) {
-			problems = append(problems, checkName(connection))
-
-			switch owner, isUsed := owners[connection]; {
-			case !isUsed:
-				owners[connection] = node.Shard
-			case owner == node.Shard:
-				problems = append(problems, fmt.Errorf("shard %s lists connection %s twice", node.Shard, connection))
-			default:
-				problems = append(problems, fmt.Errorf("connection %s is used by shards %s and %s", connection, owner, node.Shard))
-			}
-		}
-	}
-
-	placements := make([]placement, cfg.Buckets)
-
-	for _, spec := range cfg.Ranges {
-		text, _ := spec.MarshalText()
-
-		problems = append(problems, checkRange(spec, nodes, cfg.Buckets, string(text))...)
-
-		var overlaps []BucketRange
-
-		for _, bucketRange := range spec.Buckets.Ranges() {
-			for bucket := max(bucketRange.From, 0); bucket <= min(bucketRange.To, cfg.Buckets-1); bucket++ {
-				if len(placements[bucket].source) != 0 {
-					overlaps = append(overlaps, BucketRange{From: bucket, To: bucket})
-
-					continue
-				}
-
-				placements[bucket] = placement{source: spec.Shard, target: spec.Target}
-			}
-		}
-
-		if len(overlaps) != 0 {
-			problems = append(problems, fmt.Errorf("range %s: buckets %s overlap another range", text, makeBucketSet(overlaps)))
-		}
-	}
-
-	var gaps []BucketRange
-
-	for bucket, place := range placements {
-		if len(place.source) == 0 {
-			gaps = append(gaps, BucketRange{From: bucket, To: bucket})
-		}
-	}
-
-	if len(gaps) != 0 {
-		problems = append(problems, fmt.Errorf("buckets %s are not assigned to a shard", makeBucketSet(gaps)))
-	}
-
-	if err := errors.Join(problems...); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrLayout, err)
-	}
-
-	shards := make([]string, 0, len(nodes))
-	for shard := range nodes {
-		shards = append(shards, shard)
-	}
-
-	slices.Sort(shards)
-
-	return &Layout{version: cfg.Version, nodes: nodes, shards: shards, placements: placements}, nil
+	return nil
 }
 
 // Version returns the layout version.
@@ -246,51 +305,68 @@ func (l *Layout) Buckets() int {
 
 // Shards returns the shard names, sorted.
 func (l *Layout) Shards() []string {
-	return slices.Clone(l.shards)
-}
-
-// connections returns every connection name the layout references.
-func (l *Layout) connections() []string {
-	var names []string
-
-	for _, shard := range l.shards {
-		node := l.nodes[shard]
-		names = append(names, node.Master)
-		names = append(names, node.Replicas...)
+	names := make([]string, len(l.nodes))
+	for i, node := range l.nodes {
+		names[i] = node.Shard
 	}
 
 	return names
 }
 
-// ValidateTransition checks the shape of a change from old to new: the bucket
+func (l *Layout) decode(place bucketPlacement) placement {
+	var target string
+
+	if place.target != 0 {
+		target = l.nodes[place.target-1].Shard
+	}
+
+	return placement{source: l.nodes[place.source-1].Shard, target: target}
+}
+
+// ValidateTransition checks the shape of a change from current to next: the bucket
 // count stays the same, and every bucket either keeps its placement, starts
 // migrating from its shard (active A -> migrating A>B), finishes migrating
 // (A>B -> active B) or rolls back (A>B -> active A). A direct move
 // (active A -> active B) and a change of target are refused, naming the
 // buckets.
 //
+// A retained shard must keep its primary pool name. Its replicas may change.
 // It checks only the shape. A safe move also needs every writer to apply each
 // version and finish operations started with the previous one before the next
 // step, or a store that rejects writes made with an old version.
-func ValidateTransition(old, new *Layout) error {
-	if old == nil || new == nil {
+func ValidateTransition(current, next *Layout) error {
+	if current == nil || next == nil {
 		return fmt.Errorf("%w: nil layout", ErrLayout)
 	}
 
-	if old.Buckets() != new.Buckets() {
-		return fmt.Errorf("%w: bucket count changes from %d to %d", ErrLayout, old.Buckets(), new.Buckets())
+	if current.Buckets() != next.Buckets() {
+		return fmt.Errorf("%w: bucket count changes from %d to %d", ErrLayout, current.Buckets(), next.Buckets())
+	}
+
+	j := 0
+	for _, old := range current.nodes {
+		name := old.Shard
+		for j < len(next.nodes) && next.nodes[j].Shard < name {
+			j++
+		}
+		if j == len(next.nodes) {
+			break
+		}
+		if node := next.nodes[j]; node.Shard == name && node.Primary != old.Primary {
+			return fmt.Errorf("%w: shard %s changes primary from %s to %s", ErrLayout, name, old.Primary, node.Primary)
+		}
 	}
 
 	var forbidden []BucketRange
 
-	for bucket, before := range old.placements {
-		if !isAllowedStep(before, new.placements[bucket]) {
-			forbidden = append(forbidden, BucketRange{From: bucket, To: bucket})
+	for bucket, before := range current.placements {
+		if !isAllowedStep(current.decode(before), next.decode(next.placements[bucket])) {
+			forbidden = addRange(forbidden, bucket)
 		}
 	}
 
 	if len(forbidden) != 0 {
-		return fmt.Errorf("%w: buckets %s change placement without migrating", ErrLayout, makeBucketSet(forbidden))
+		return fmt.Errorf("%w: buckets %s change placement without migrating", ErrLayout, BucketSet{ranges: forbidden})
 	}
 
 	return nil
@@ -315,30 +391,50 @@ func checkName(name string) error {
 	return nil
 }
 
-func checkRange(spec RangeSpec, nodes map[string]NodeSpec, buckets int, text string) []error {
+func checkRange(spec RangeSpec, ids map[string]shardID, buckets int) ([]error, bool) {
 	var problems []error
 
-	for _, shard := range []string{spec.Shard, spec.Target} {
+	canPlace := true
+	if len(spec.Shard) == 0 {
+		canPlace = false
+		problems = append(problems, fmt.Errorf("range %s has an empty source shard", spec.description()))
+	}
+
+	for index, shard := range [2]string{spec.Shard, spec.Target} {
 		if len(shard) == 0 {
 			continue
 		}
 
 		problems = append(problems, checkName(shard))
 
-		if _, isKnown := nodes[shard]; !isKnown {
-			problems = append(problems, fmt.Errorf("range %s names unknown shard %s", text, shard))
+		if ids[shard] == 0 {
+			if index == 0 {
+				canPlace = false
+			}
+
+			problems = append(problems, fmt.Errorf("range %s names unknown shard %s", spec.description(), shard))
 		}
 	}
 
 	if len(spec.Target) != 0 && spec.Target == spec.Shard {
-		problems = append(problems, fmt.Errorf("range %s migrates shard %s to itself", text, spec.Shard))
+		problems = append(problems, fmt.Errorf("range %s migrates shard %s to itself", spec.description(), spec.Shard))
 	}
 
-	for _, bucketRange := range spec.Buckets.Ranges() {
-		if bucketRange.To >= buckets {
-			problems = append(problems, fmt.Errorf("range %s is outside 0-%d", text, buckets-1))
-		}
+	ranges := spec.Buckets.ranges
+	if len(ranges) > 0 && ranges[len(ranges)-1].To >= buckets {
+		canPlace = false
+		problems = append(problems, fmt.Errorf("range %s is outside 0-%d", spec.description(), buckets-1))
 	}
 
-	return problems
+	return problems, canPlace
+}
+
+func addRange(ranges []BucketRange, bucket int) []BucketRange {
+	if n := len(ranges); n > 0 && ranges[n-1].To+1 == bucket {
+		ranges[n-1].To = bucket
+
+		return ranges
+	}
+
+	return append(ranges, BucketRange{From: bucket, To: bucket})
 }

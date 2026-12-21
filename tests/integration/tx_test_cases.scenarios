@@ -1,0 +1,22 @@
+Feature: PostgreSQL transaction boundaries
+
+  # TestExecOneRollbackPostgres
+  Scenario: ExecOne reports cardinality after execution
+    Given a transaction contains two rows
+    When a savepoint callback returns the ExecOne error from deleting both
+    Then the caller receives pgx.ErrTooManyRows
+    And both rows remain in the outer transaction
+
+  # TestBeginValuePostgres
+  Scenario: A successful callback commits only the nested transaction
+    Given an outer transaction is open
+    When BeginValue passes the child transaction to the callback and the callback returns 1 and nil
+    Then the child transaction commits successfully and the method returns 1 and nil
+    And the outer transaction remains open
+
+  # TestBeginValuePostgres
+  Scenario: A callback error rolls back the child transaction
+    Given an outer transaction is open
+    When the BeginValue callback returns error E
+    Then the child transaction is rolled back and the method returns zero and E
+    And the outer transaction remains open

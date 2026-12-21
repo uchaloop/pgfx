@@ -1,0 +1,42 @@
+Feature: PostgreSQL error inspection
+
+  # TestPostgresErrorClassification
+  Scenario: Inspect a wrapped error
+    Given a PostgreSQL error or an unrelated error
+    When the caller asks for the PostgreSQL error and SQLSTATE
+    Then wrapped PostgreSQL errors retain their identity and code while unrelated errors yield nil and an empty code
+
+  # TestAsPgErrorCustomAndJoinOrder
+  Scenario: Adapters and joined errors
+    Given a custom adapter or several PostgreSQL causes
+    When AsPgError walks the chain
+    Then it returns the first matching pointer
+
+  # TestIsConstraint
+  Scenario: Exact constraint identity
+    Given a named constraint violation
+    When the caller checks its SQLSTATE and name
+    Then only a nonempty exact match on the first PostgreSQL error succeeds
+
+  # TestTargetSessionAttrsErrors
+  Scenario: Classify PostgreSQL role and access mode mismatches
+    Given a direct, wrapped or hook-provided target session error
+    When fallback and the breaker classify the error
+    Then each mismatch allows fallback and counts as a breaker failure
+    And joined errors allow fallback only when every cause qualifies
+    And an application error preserves the failure while cancellation makes it neutral
+
+  # TestWrappedNetworkTimeout
+  Scenario: A network wrapper reports a timeout
+    Given a timeout wrapping a plain or network error, possibly inside a joined error
+    When fallback and the breaker inspect the causes
+    Then a read timeout counts as a failure without a retry
+    And dial timeouts and ordinary network failures allow a retry
+    And cancellation, decoding errors and SQL statements retain their own classification
+
+  # TestTimeoutClosedConnection
+  Scenario: A network timeout wraps a closed connection
+    Given EOF, unexpected EOF, a closed socket or a closed PostgreSQL connection
+    When a timeout wraps the failure
+    Then the breaker records a failure and only a dial timeout allows retry
+    And a joined read timeout or a scan failure prevents retry

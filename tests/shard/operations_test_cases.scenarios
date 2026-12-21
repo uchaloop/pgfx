@@ -1,0 +1,150 @@
+Feature: Shard operations
+
+  # TestEachLimitBoundsConcurrency
+  Scenario: With a limit of two, the third handler waits for a slot
+    Given the current layout contains shards a, b, c and d
+    When Router.Each runs with a limit of two and the first two handlers wait for permission to proceed
+    Then the third handler waits until one of them finishes
+    When the handlers are allowed to finish
+    Then at most two handlers run concurrently for the rest of the traversal
+
+  # TestEachLimitVisitsEveryShardOnce
+  Scenario: A successful traversal processes each shard exactly once
+    Given the current layout contains shards a, b, c and d
+    When Router.Each runs with a limit of two and all handlers succeed
+    Then the traversal returns nil
+    And the handler runs exactly once for each of shards a, b, c and d in any order
+
+  # TestEachLimitWaitsForLastHandler
+  Scenario: Traversal waits for the last handler to finish
+    Given a traversal of four shards is running with a limit of two
+    And three handlers have succeeded and the fourth is still running
+    Then Router.Each has not yet returned
+    When the fourth handler succeeds
+    Then Router.Each returns nil
+
+  # TestWriteActive
+  Scenario: Active writes
+    Given one active owner
+    When Write processes a key
+    Then the owner is called once and has one successful result
+
+  # TestWriteMigrationSourceFailure
+  Scenario: Partial write
+    Given a migrating bucket and a failing source
+    When Write processes the key
+    Then the target still runs and the source error remains identifiable
+
+  # TestWriteMigrationTargetOpen
+  Scenario: Destination unavailable
+    Given a migrating bucket with an open target breaker
+    When Write processes the key
+    Then the source runs and the refused target is reported
+
+  # TestWritePanicNeutral, TestReadPanicNeutral, TestReadShardPanicNeutral
+  Scenario: Release probes on panic
+    Given a callback holding a recovery probe
+    When the callback panics
+    Then the panic propagates and another probe can run
+
+  # TestReadSkipsOpenPrimary, TestReadShard
+  Scenario: Read from a replica
+    Given a primary that refuses reads and an available replica
+    When the caller reads by key or shard
+    Then the replica supplies the value
+
+  # TestReadAllOpen
+  Scenario: Every pool refuses
+    Given all read breakers are open
+    When Read requests a permit
+    Then the callback never runs and the result matches ErrShardUnavailable
+
+  # TestReadKeepsUnusedProbe
+  Scenario: An unused replica retains its probe
+    Given a healthy primary and a replica eligible for a probe
+    When the primary answers the read
+    Then the replica still permits a probe
+
+  # TestReadUsesRouteSnapshot
+  Scenario: Stable read ownership
+    Given a layout update overlaps a read
+    When the read resolves its pool
+    Then the original source supplies the value
+
+  # TestEach
+  Scenario: Visit all shards despite failures
+    Given multiple shards and a callback that can fail
+    When Each traverses them
+    Then all are visited and failures are returned
+
+  # TestEachReadShardPrimaryDown
+  Scenario: Traversal with unavailable primary
+    Given a shard with a failed primary and a healthy replica
+    When Each calls ReadFrom
+    Then the replica answers without closing the primary breaker
+
+  # TestPartitionMigrating
+  Scenario: Group migrating items
+    Given a batch spanning active and migrating buckets
+    When PartitionBy groups items by destination
+    Then migrating items appear in both groups with original indexes
+
+  # TestPartitionSingleSnapshot
+  Scenario: Stable partition version
+    Given a layout update that renumbers the source during key extraction
+    When PartitionBy finishes grouping
+    Then every group uses the original version and primary pool
+
+  # TestPartitionOutOfRange
+  Scenario: Reject a bad key
+    Given one key falls outside the layout
+    When PartitionBy groups the batch
+    Then ErrLayout is returned without partial groups
+
+  # TestPartitionOrder
+  Scenario: Preserve input order
+    Given items for multiple destinations
+    When PartitionBy builds the groups
+    Then groups are sorted by shard and each preserves input order
+
+  # TestPartitionEmpty
+  Scenario: Empty batch
+    Given an empty input
+    When PartitionBy runs
+    Then no groups are produced
+
+  # TestPartitionKeepsDuplicates
+  Scenario: Preserve duplicate keys
+    Given two items with the same key
+    When PartitionBy groups the input
+    Then both occurrences retain their indexes
+
+  # TestWriteCancellation
+  Scenario: Skip canceled writes
+    Given two destinations without breakers
+    When the source cancels or the deadline has expired
+    Then each skipped destination reports the context error
+
+  # TestEachCancellation
+  Scenario: Drain callbacks on cancellation
+    Given a bounded visit
+    When cancellation or a deadline interrupts the visit
+    Then started callbacks finish and handler and context errors are retained
+
+  # TestEachPanicOrder
+  Scenario: Re-raise the first panic by shard name
+    Given multiple panicking callbacks
+    When serial and parallel visits finish
+    Then all callbacks finish before the first panic in name order is raised
+
+  # TestPartitionOwnership
+  Scenario: Own all exposed slices
+    Given a migrating bucket with a replica
+    When routes and partition results are modified
+    Then snapshot pools and other groups remain intact and keys are evaluated once
+
+  # TestEachSnapshotUpdate
+  Scenario: Finish a visit on its original layout
+    Given a visit that adds a shard before the existing names
+    When the last original callback mutates its replica slice and cancels the context
+    Then the original shards finish successfully and the published replica stays intact

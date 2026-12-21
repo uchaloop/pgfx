@@ -1,0 +1,55 @@
+Feature: Programmatic connection options
+
+  # TestBuildTracerOptIn
+  Scenario: Opt-in tracing
+    Given no tracer is requested
+    When the caller compares default and enabled tracing
+    Then the default is nil and explicit tracing creates a tracer
+
+  # TestPoolConfigBeforeConnect, TestPoolConfigAfterConnect
+  Scenario: Connection callbacks
+    Given native callbacks supplied through pool options
+    When the prepared before-connect and after-connect hooks run
+    Then the registered callbacks are invoked
+
+  # TestPoolHooksNilOverrides
+  Scenario: Clear native callbacks
+    Given options install pool callbacks
+    When a later option assigns nil
+    Then the corresponding native hook fields are nil
+
+  # TestWithRuntimeParam
+  Scenario: Session parameters
+    Given a configured or empty runtime parameter map
+    When WithRuntimeParam sets a key
+    Then the connection configuration contains the requested value
+
+  # TestDefaultQueryExecMode, TestStatementCacheCapacity
+  Scenario: Driver settings
+    Given simple_protocol mode or a statement capacity of 128
+    When the configuration is prepared
+    Then the corresponding native field has the requested value
+
+  # TestEffectiveCacheSettings
+  Scenario: Explicit zero and native overrides
+    Given zero statement capacity and negative description capacity
+    When pgx settings are resolved and native overrides applied
+    Then both capacities and the override survive while an unknown mode string fails parsing
+
+  # TestNativePoolConfig
+  Scenario: Preserve the breaker tracer
+    Given the breaker is enabled and statement caching disabled
+    When a native callback sets MaxConns to 7 and clears the tracer
+    Then the pool has MaxConns 7, capacity zero and a breaker tracer
+
+  # TestWithTracer
+  Scenario: Preserve tracer identity
+    Given one custom tracer
+    When the tracer is built
+    Then the original instance is returned
+
+  # TestWithSQLInQueryMetrics
+  Scenario: Explicit SQL capture
+    Given metrics include SQL by request
+    When select 1 completes
+    Then the callback receives select 1 as the SQL text

@@ -1,0 +1,13 @@
+Feature: Load shard.LayoutConfig with confmaker
+
+  # TestLayoutConfigManifest
+  Scenario: Configuration keys
+    Given default and named layout registrations
+    When confmaker builds the manifest
+    Then the four fields have the expected environment prefixes
+
+  # TestLayoutConfigLoadJSONFromEnv
+  Scenario: Load a migration
+    Given environment values with JSON node and range arrays
+    When confmaker loads the configuration
+    Then the primary, replicas, source and destination match the specified layout

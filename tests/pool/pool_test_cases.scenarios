@@ -1,0 +1,43 @@
+Feature: Pool creation and metadata
+
+  # TestPoolProviderRejectsInvalidConfig
+  Scenario: Invalid port
+    Given a malformed port
+    When the pool provider resolves the endpoint
+    Then creation fails
+
+  # TestPoolProviderLazy, TestPoolProviderStartupPing
+  Scenario: Lazy and verified startup
+    Given an unreachable endpoint
+    When the provider starts a pool
+    Then lazy startup succeeds and a mandatory ping fails
+
+  # TestWithName
+  Scenario: Pool labels
+    Given named, unnamed and nil pools
+    When Name resolves each label
+    Then only the named pool reports node3
+
+  # TestQueryMetricConnection
+  Scenario: Metric labels
+    Given a pool named node3 with metrics enabled
+    When a query finishes
+    Then the connection label is node3
+
+  # TestModuleForNameAndGroup
+  Scenario: Fx name precedence
+    Given modules a and b including a conflicting explicit label
+    When the pgfx group is resolved
+    Then the group contains both module names
+
+  # TestPoolMetadataSurvivesReset
+  Scenario: Keep pool identity
+    Given a named pool with a breaker
+    When the pool resets its connections
+    Then its name and breaker remain available
+
+  # TestConnectHookErrorContract
+  Scenario: Preserve hook error identity
+    Given a failure, nil or a driver preference signal
+    When the connection hook wrapper handles it
+    Then a failure preserves its text and cause while nil and the preference signal pass through

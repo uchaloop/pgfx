@@ -1,0 +1,28 @@
+Feature: Shard transaction boundaries
+
+  # TestPartitionPartialSuccess
+  Scenario: Retry a failed group independently
+    Given a migrating item belongs to two groups and the destination has a conflicting row
+    When each group runs in its own transaction
+    Then the source commits and the destination rolls back its entire group
+    When the conflict is removed and only the failed group is retried
+    Then the destination stores both rows
+
+  # TestRouterTwoInstancesIntegration
+  Scenario: Manage named shard pools through Fx
+    Given two PostgreSQL instances and one unavailable shard
+    When the router receives the unordered pool group
+    Then both healthy shards accept writes and the unavailable shard opens its breaker
+    And stopping Fx closes all three pools
+
+  # TestPaginationDisconnect
+  Scenario: Retry pagination after disconnect
+    Given a primary and replica
+    When the primary disconnects during page, count or cursor retrieval
+    Then the replica supplies the complete result and the primary breaker opens
+
+  # TestPaginationMixedFailure
+  Scenario: Preserve attempted replica errors
+    Given an open primary breaker and a reachable replica
+    When page and cursor queries fail with division by zero
+    Then the failure includes the breaker and SQLSTATE 22012 without ErrShardUnavailable

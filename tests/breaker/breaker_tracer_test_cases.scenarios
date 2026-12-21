@@ -1,0 +1,49 @@
+Feature: Breaker accounting for driver events
+
+  # TestStateTracerAcquireSuccessNeutral
+  Scenario: Acquisition does not prove a successful query
+    Given a pending failure count
+    When a connection is acquired before the next failure
+    Then the failures still reach the threshold
+
+  # TestStateTracerBatchOnce
+  Scenario: Count one operation per batch
+    Given a batch with failing statements
+    When the tracer observes the failed statement and receives two batch completion events
+    Then the batch counts as one failure
+
+  # TestStateTracerHalfOpenIgnored
+  Scenario: Only the probe can close a breaker
+    Given a probe in progress
+    When an unrelated tracer event succeeds
+    Then an independent request is still refused
+
+  # TestStateTracerKeepsUserTracer
+  Scenario: Compose tracers
+    Given a custom tracer and an enabled breaker
+    When query and acquisition failures occur
+    Then the user tracer receives query events and both failures count
+
+  # TestStateTracerStaleGeneration
+  Scenario: Ignore stale results
+    Given a query starts before the breaker opens
+    When it succeeds after opening
+    Then the breaker stays open
+
+  # TestStateTracerSuppressionFixedAtStart
+  Scenario: Nested events stay suppressed
+    Given a query starts inside a permit
+    When its end arrives after Done
+    Then it stays suppressed while a later query on the same context counts
+
+  # TestStateTracerWithoutBreaker
+  Scenario: Avoid an unused tracer
+    Given no breaker, metrics or tracing
+    When the pool builds its tracer
+    Then the tracer is nil
+
+  # TestStateTracerCopyFrom
+  Scenario: Account for COPY completion
+    Given a breaker that opens after two failures
+    When one COPY times out, another succeeds and a third times out
+    Then the successful COPY resets the failure count and one more timeout opens the breaker

@@ -5,22 +5,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
-
-// BreakerConfig enables a per-connection circuit breaker. Failures == 0
-// disables it. When enabled, Failures consecutive failed operations open the
-// breaker for OpenFor; after that a single probe operation decides whether it
-// closes again.
-type BreakerConfig struct {
-	// Failures is the number of consecutive failed operations that opens the
-	// breaker. Zero disables the breaker.
-	Failures int `env:"FAILURES" envDoc:"Consecutive failed operations that open the connection breaker; zero disables it."`
-
-	// OpenFor is how long the breaker refuses operations before it lets one
-	// probe through. It also bounds how long an unfinished probe holds its
-	// permit.
-	OpenFor time.Duration `env:"OPEN_FOR" envDoc:"How long an open breaker refuses operations before one probe; required when failures is set."`
-}
 
 type breakerState uint8
 
@@ -29,17 +17,30 @@ const (
 	stateOpen
 )
 
-// Breaker is a per-connection circuit breaker created with the connection from
-// Config.Breaker; DB.Breaker returns it.
+type outcome uint8
+
+const (
+	outcomeNeutral outcome = iota
+	outcomeFailure
+	outcomeSuccess
+)
+
+// Breaker is a circuit breaker shared by all connections in an Fx pool.
+// Configure it with Config.Breaker and access it with [BreakerFor].
 //
 // An operation asks for a permit with Attempt and reports its outcome with
 // Done or Release. Failures (unavailability, timeouts, SQLSTATE 57014) count;
 // a server answer, including an SQL error, resets the count; cancellation and
-// application errors are neutral. Queries that do not run inside an Attempt
+// application errors are neutral. Local errors that [IsUnavailable] classifies
+// as connection failures also count. Queries that do not run inside an Attempt
 // are counted command by command through the connection's tracer, so a
 // transaction should run inside an Attempt to count as one operation.
 //
-// An open breaker does not block queries issued directly through DB: callers
+// For joined errors, cancellation takes precedence and leaves the count
+// unchanged. Otherwise any failure increments the count. In the absence
+// of failures, a server response resets it. Other errors are neutral.
+//
+// An open breaker does not block queries issued directly through the pool: callers
 // check Attempt first. While half-open, only the probe's owner decides the
 // next state.
 type Breaker struct {
@@ -64,19 +65,23 @@ type Attempt struct {
 	isFinished atomic.Bool
 }
 
-// attemptKey marks a context with the unfinished operation of one breaker.
 type attemptKey struct {
 	breaker *Breaker
 }
 
-// outcome is what an operation's result means for the breaker.
-type outcome uint8
+type stateTracer struct {
+	breaker *Breaker
+}
 
-const (
-	outcomeNeutral outcome = iota
-	outcomeFailure
-	outcomeSuccess
-)
+type traceKey struct {
+	breaker *Breaker
+}
+
+type traceDecision struct {
+	generation   uint64
+	isSuppressed bool
+	isEnded      atomic.Bool
+}
 
 func makeBreaker(cfg BreakerConfig) *Breaker {
 	if cfg.Failures == 0 {
@@ -84,16 +89,6 @@ func makeBreaker(cfg BreakerConfig) *Breaker {
 	}
 
 	return &Breaker{cfg: cfg, now: time.Now}
-}
-
-// Breaker returns the connection's breaker, or nil when Config.Breaker is
-// disabled or the DB was assembled outside pgfx.
-func (d *DB) Breaker() *Breaker {
-	if d.state == nil {
-		return nil
-	}
-
-	return d.state.breaker
 }
 
 // Attempt returns a permit for one operation, or ErrBreakerOpen.
@@ -114,14 +109,14 @@ func (d *DB) Breaker() *Breaker {
 //
 // A nil Breaker (disabled) grants every Attempt and records nothing.
 func (b *Breaker) Attempt(ctx context.Context) (context.Context, *Attempt, error) {
-	if b == nil {
+	if b == nil || b.hasActiveAttempt(ctx) {
 		return ctx, &Attempt{isNested: true}, nil
 	}
 
-	if outer, isOK := ctx.Value(attemptKey{breaker: b}).(*Attempt); isOK && !outer.isFinished.Load() {
-		return ctx, &Attempt{isNested: true}, nil
-	}
+	return b.begin(ctx)
+}
 
+func (b *Breaker) begin(ctx context.Context) (context.Context, *Attempt, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -148,12 +143,20 @@ func (b *Breaker) Attempt(ctx context.Context) (context.Context, *Attempt, error
 // a server answer (nil or an SQL error) is a success, and cancellation or an
 // application error is neutral. Only the first Done or Release counts.
 func (a *Attempt) Done(err error) {
-	a.finish(classify(err))
+	if a == nil || a.isNested || a.isFinished.Load() {
+		return
+	}
+
+	result, _ := classifyError(err)
+	a.finish(result)
 }
 
 // Release ends the operation without a verdict, for example after a panic.
 // It frees a held probe permit and leaves the failure count unchanged.
 func (a *Attempt) Release() {
+	if a == nil || a.isFinished.Load() {
+		return
+	}
 	a.finish(outcomeNeutral)
 }
 
@@ -165,8 +168,6 @@ func (a *Attempt) finish(result outcome) {
 	a.breaker.settle(a, result)
 }
 
-// settle applies an operation's outcome. While open, only the current probe
-// decides; while closed, only operations of the current generation count.
 func (b *Breaker) settle(attempt *Attempt, result outcome) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -193,8 +194,6 @@ func (b *Breaker) settle(attempt *Attempt, result outcome) {
 	}
 }
 
-// record applies a tracer event of the given generation. Events change only a
-// closed breaker; while open or half-open the probe's owner decides.
 func (b *Breaker) record(generation uint64, result outcome) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -204,7 +203,6 @@ func (b *Breaker) record(generation uint64, result outcome) {
 	}
 }
 
-// currentGeneration returns the generation new tracer events belong to.
 func (b *Breaker) currentGeneration() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -212,12 +210,10 @@ func (b *Breaker) currentGeneration() uint64 {
 	return b.generation
 }
 
-// isSuppressed reports whether ctx carries an unfinished operation of b, whose
-// own Done reports the outcome.
-func (b *Breaker) isSuppressed(ctx context.Context) bool {
-	attempt, isOK := ctx.Value(attemptKey{breaker: b}).(*Attempt)
+func (b *Breaker) hasActiveAttempt(ctx context.Context) bool {
+	attempt, ok := ctx.Value(attemptKey{breaker: b}).(*Attempt)
 
-	return isOK && !attempt.isFinished.Load()
+	return ok && !attempt.isFinished.Load()
 }
 
 func (b *Breaker) count(result outcome) {
@@ -247,44 +243,75 @@ func (b *Breaker) close() {
 	b.generation++
 }
 
-// classify reads err with the breaker policy, in priority order: cancellation
-// anywhere is neutral; any failing part (unavailability, a deadline, a timeout,
-// SQLSTATE 57014) is a failure; a server answer is a success; nil is a success;
-// anything else is neutral. Decoding errors stop the walk, so an error inside
-// pgx.ScanArgError is neither a failure nor a success.
-func classify(err error) outcome {
-	if err == nil {
-		return outcomeSuccess
+func (t stateTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	return t.start(ctx)
+}
+
+func (t stateTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
+	t.end(ctx, data.Err, false)
+}
+
+func (t stateTracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchStartData) context.Context {
+	return t.start(ctx)
+}
+
+func (stateTracer) TraceBatchQuery(context.Context, *pgx.Conn, pgx.TraceBatchQueryData) {}
+
+// TraceBatchEnd counts once: pgx calls it after an early SendBatch error and
+// again from BatchResults.Close.
+func (t stateTracer) TraceBatchEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceBatchEndData) {
+	t.end(ctx, data.Err, false)
+}
+
+func (t stateTracer) TraceCopyFromStart(
+	ctx context.Context,
+	_ *pgx.Conn,
+	_ pgx.TraceCopyFromStartData,
+) context.Context {
+	return t.start(ctx)
+}
+
+func (t stateTracer) TraceCopyFromEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceCopyFromEndData) {
+	t.end(ctx, data.Err, false)
+}
+
+func (t stateTracer) TraceAcquireStart(
+	ctx context.Context,
+	_ *pgxpool.Pool,
+	_ pgxpool.TraceAcquireStartData,
+) context.Context {
+	return t.start(ctx)
+}
+
+// TraceAcquireEnd counts only failures: a successful acquisition says nothing
+// about the operation that follows.
+func (t stateTracer) TraceAcquireEnd(ctx context.Context, _ *pgxpool.Pool, data pgxpool.TraceAcquireEndData) {
+	t.end(ctx, data.Err, true)
+}
+
+func (t stateTracer) start(ctx context.Context) context.Context {
+	breaker := t.breaker
+
+	decision := &traceDecision{isSuppressed: breaker.hasActiveAttempt(ctx)}
+	if !decision.isSuppressed {
+		decision.generation = breaker.currentGeneration()
 	}
 
-	var isCanceled, isFailure, isServer bool
+	return context.WithValue(ctx, traceKey{breaker: breaker}, decision)
+}
 
-	walkError(err, false, func(leaf errorLeaf) {
-		switch leaf.kind {
-		case leafCanceled:
-			isCanceled = true
-		case leafDeadline, leafTLS, leafClosed, leafNetwork:
-			isFailure = true
-		case leafServer:
-			_, isUnavailable := unavailableStates[leaf.code]
-			if isUnavailable || leaf.code == "57014" {
-				isFailure = true
-			} else {
-				isServer = true
-			}
-		case leafOther:
-			isFailure = isFailure || leaf.isConnect
-		}
-	})
+func (t stateTracer) end(ctx context.Context, err error, isFailureOnly bool) {
+	breaker := t.breaker
 
-	switch {
-	case isCanceled:
-		return outcomeNeutral
-	case isFailure:
-		return outcomeFailure
-	case isServer:
-		return outcomeSuccess
-	default:
-		return outcomeNeutral
+	decision, ok := ctx.Value(traceKey{breaker: breaker}).(*traceDecision)
+	if !ok || decision.isSuppressed || !decision.isEnded.CompareAndSwap(false, true) {
+		return
 	}
+
+	result, _ := classifyError(err)
+	if result == outcomeNeutral || (isFailureOnly && result != outcomeFailure) {
+		return
+	}
+
+	breaker.record(decision.generation, result)
 }

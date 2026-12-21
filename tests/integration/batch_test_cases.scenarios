@@ -1,0 +1,21 @@
+Feature: Native pgx batch results and transaction ownership
+
+  # TestQueuePostgres
+  Scenario: Consume typed callbacks through Close
+    Given a batch of scalar, struct, list and optional reads
+    When the application closes the native results
+    Then successful callbacks fill their destinations
+    And a cardinality error preserves earlier assignments and skips later callbacks
+
+  # TestQueueExecOnePostgres
+  Scenario: Check affected rows within a caller-owned transaction
+    Given a queued insert inside a transaction
+    When the insert affects zero, one or two rows
+    Then Close returns ErrNoRows, nil or ErrTooManyRows respectively
+
+  # TestBatchTransactionPostgres
+  Scenario: Complete a batch-owned transaction with one pool connection
+    Given two writes separated by a queued read
+    When the batch succeeds or fails during preparation, SQL execution, decoding or commit
+    Then explicit rollback or commit releases the connection and only a successful commit persists both writes
+    And without an explicit transaction a client-side cardinality error leaves both writes applied

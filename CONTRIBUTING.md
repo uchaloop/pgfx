@@ -17,9 +17,40 @@ Run the local checks below and PostgreSQL tests for database-related changes.
 Mention the checks you ran and any you could not run in the PR description.
 Keep generated query plans, logs and local artifacts out of the repository.
 
-Use the Go version declared in [go.mod](go.mod) and run commands from the repository
-root. [CI](.github/workflows/ci.yml) checks formatting, module consistency, vet,
-Staticcheck and race tests, including integration and restart tests on PostgreSQL 17.
+Run commands from the repository root. The [core module](go.mod) supports Go
+1.26.0 and later. The [integration module](tests/integration/go.mod) requires
+Go 1.27.0 or later. Use Go 1.27.5 for the full local suite to match
+[CI](.github/workflows/ci.yml). CI also tests the core module on Go 1.26.x.
+
+## Test scenarios
+
+Describe the expected behavior in English in `tests/<area>/*_test_cases.scenarios`
+before implementing or changing a unit test. Link each scenario to its top-level
+Go tests with a comma-separated comment. Use a scenario outline and an examples
+table for variants with the same setup and assertions.
+
+```gherkin
+Feature: Page bounds
+
+  # TestMakeBounds
+  Scenario: Compute the offset for the third page
+    Given a page size of 20
+    When the caller requests page 3
+    Then the limit is 20 and the offset is 40
+```
+
+Keep scenario descriptions in the specification files. Reserve Go comments
+for public API documentation, build and tool directives, and executable
+example output. Use isolated dependencies for unit tests. In the core module,
+keep PostgreSQL checks behind the integration build tag.
+
+CI compares the specifications with the top-level tests listed by Go in the
+default build of each module. It checks references and the order of Given,
+When and Then. Review the inputs and expected results against the assertions
+when changing either file. Benchmarks, examples, fuzz targets and subtests do
+not require separate entries. Files directly under `tests/integration` describe the root
+module's PostgreSQL tests behind the integration build tag. These files are
+excluded from both checks. Each nested test package keeps its own scenarios.
 
 ## Local checks
 
@@ -27,6 +58,7 @@ Staticcheck and race tests, including integration and restart tests on PostgreSQ
 export GOWORK=off
 gofmt -l .
 go mod tidy -diff
+go run ./scripts/check-scenarios.go
 go vet ./...
 go vet -tags=integration ./...
 go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
@@ -35,9 +67,8 @@ staticcheck -tags=integration ./...
 go test -count=1 -race -timeout=5m ./...
 ```
 
-`gofmt -l` should print no files. Database examples in `example_test.go` are
-compiled but require an `orders` schema to execute; examples with `Output`
-comments run as part of `go test`. The README [Quick start](README.md#quick-start-with-fx)
+`gofmt -l` should print no files. Examples with output comments run as part of
+`go test`. The README [Quick start](README.md#quick-start)
 shows how to run an Fx application with `POSTGRES_*` settings.
 
 ## PostgreSQL integration tests
@@ -80,37 +111,60 @@ database, user and password. Without it this test skips. It also expects
 nothing to listen on `127.0.0.1:55435`, which stands for a shard that is down.
 `TestWriteConvergesWithVersion` uses two schemas on the server configured by
 `PGFX_TEST_HOST` and does not require `PGFX_TEST_HOST_B`. CI starts a second
-service and checks with `jq` that both tests passed.
+service and verifies the required tests with `jq`. `TestPartitionPartialSuccess`
+uses the two schemas to check transaction rollback and retry on one shard.
 
-The [sharding example](examples/sharding/README.md) uses the same two-host
-variables. Its tests create unique schemas and exercise the runnable example
-code with `MaxConns=1`. `TestShardDockerRecovery` additionally requires
-`PGFX_SHARD_DOCKER_CONTAINER`, naming the disposable container at
-`PGFX_TEST_HOST_B`. It stops and starts that server, so run it separately from
-other suites using the same servers:
+Run the [routing examples](shard/example_test.go) without PostgreSQL:
 
 ```sh
-PGFX_SHARD_DOCKER_CONTAINER=pgfx-example-b \
-  go test -count=1 -race -timeout=2m -tags=integration \
-  -run '^TestShardDockerRecovery$' -v ./examples/sharding
+go test -count=1 -run '^Example' -v ./shard
 ```
-
-CI runs the example transaction, partial-success, Fx and Docker recovery tests
-against its PostgreSQL services and checks each required test's `pass` event.
 
 Tests using `pgfx/pgfxtest` share the same connection variables and manage their own
 fixtures. For use in your application, see [Testing](README.md#testing).
-The integration suite also executes the optional-row, buffer-reuse,
-transaction-value and page examples through `TestDocumentationExamples`.
-They use `generate_series` and need no application tables. The
+`TestDocumentationExamples` runs query, pagination, batch, transaction,
+metrics and fallback examples. Each connection creates a temporary
+`products` table, so the test role needs permission to create temporary tables. The
 [page package examples](page/example_test.go) need no database and run with
 plain `go test`.
 
+## Configuration, README and end-to-end tests
+
+The integration module checks confmaker configuration, local README links
+and compilation of the quick start, repo fragments and test snippet against
+the pinned confx release. These checks run without Docker.
+
+```sh
+(
+    set -e
+    cd tests/integration
+    export GOWORK=off
+    go mod tidy -diff
+    go vet ./...
+    staticcheck ./...
+    go run ../../scripts/check-scenarios.go -integration
+    go test -count=1 -race ./confmaker ./readme
+)
+```
+
+Start Docker for the full suite. The confx tests use PostgreSQL containers
+to check pool selection, concurrent shutdown, cancellation during a ping and
+recovery. The shard tests cover migration, restart and physical replication.
+`TestShardDockerRecovery` retries a dual write through the original router
+and pool after restarting its container.
+
+```sh
+(
+    cd tests/integration || exit 1
+    GOWORK=off go test -count=1 -race -timeout=5m ./...
+)
+```
+
 ## Additional checks
 
-Run these when changing pagination performance or ping monitor behavior.
+Run the relevant checks when changing pagination, TLS, monitoring or the circuit breaker.
 
-### Pagination-lab
+### Pagination lab
 
 You can run the [Pagination lab workflow](.github/workflows/pagination-lab.yml)
 manually in GitHub Actions, or reproduce it locally with the commands below.
@@ -142,38 +196,38 @@ match the test helper. `PGFX_PAGE_TEST_HOST` is required; there is no fallback
 to `PGFX_TEST_HOST`. `PGFX_PAGE_PLAN_DIR` must already exist. These credentials
 and disabled TLS are only for the disposable lab.
 
-The test compares two ways to read a page. `window` is one `FetchPage`
-statement with `count(*) OVER ()`; `split` is `FetchRows` followed by a separate
-`COUNT(*)`. Expected: six passing leaf subtests (`window/first`, `window/deep`,
-`window/empty`, `split/first`, `split/deep`, `split/empty`) and nine EXPLAIN
-artifacts: `page-window-{first,deep,empty}-page.json` and
-`page-split-{first,deep,empty}-{rows,count}.json`.
-With a limit of 20 and ID ascending, the cases cover offset 0, offset 1800000,
-and offset 2000020 (past the end). Each verifies the returned list and
-Total=2000000; the empty page must still return the total. Every statement is
-explained. Plans are observations, not requirements for a particular scan type.
+Compare the median time for a page and its total using `FetchPage` with
+`COUNT(*) OVER ()` or separate row and count queries. The lab covers the first
+page, a deep offset and an offset past the end. For the empty page,
+`FetchPage` repeats the query with `LIMIT 1 OFFSET 0` to read the total.
 
-The test reports the median latency of one page with its total after warmup,
-including queries, network and decoding in each mode. The window statement
-evaluates every matching row before LIMIT applies, and a page past the end runs
-it twice; compare both modes before choosing one for a large table.
-Run performance checks without `-race`;
-use the separate integration command for race checks. Measurements are not
-cold-cache results or performance guarantees. Record PostgreSQL version,
-hardware, cache conditions, indexes and dataset when comparing runs. Inspect
-`Actual Rows`, buffer hits/reads, filters and sorts in the saved EXPLAIN ANALYZE
-output. Deep offsets normally scan the skipped prefix; COUNT processes the
-complete base result. NULLs, joins and selective filters need their own
-representative measurements.
+Inspect the JSON plans in `PGFX_PAGE_PLAN_DIR` for rows scanned, buffer reads
+and sorts. Run timing comparisons without `-race`. Results include network
+and decoding time after warmup. Record PostgreSQL version, hardware, cache
+conditions, indexes and data distribution when comparing runs.
 
 Remove the disposable container using the cleanup command in PostgreSQL integration tests above.
+
+### TLS host fallback
+
+Run as a non-root user with OpenSSL 3 on PATH and `initdb` next to `pg_ctl`.
+
+```sh
+PGFX_HEALTH_PG_CTL="$(command -v pg_ctl)" go test -count=1 -race -tags=integration -run '^TestTLSHostFallbackIntegration$' -v .
+```
+
+The test creates two temporary loopback-only clusters and issues separate server certificates.
+It stops the first server and checks the same pool against the second through `pg_stat_ssl`.
+The test permits one shutdown error on the idle connection. It also checks hostname and CA
+rejection under `verify-full` and TLS negotiation under `allow` and `prefer`.
+It skips when `PGFX_HEALTH_PG_CTL` is unset. No existing data directory is used.
 
 ### Ping monitor and breaker restart tests
 
 Ordinary integration tests cover pool saturation, short failures, disabled
 monitoring, named connections and stop cancellation, and the breaker's recovery
 through an in-process TCP proxy. `TestPingPostgresRestart` and
-`TestBreakerPostgresRestart` are separately opt-in because it stops and restarts a PostgreSQL server. Use only
+`TestBreakerPostgresRestart` are separately opt-in because they stop and restart PostgreSQL. Use only
 a dedicated disposable local cluster initialized with `initdb` and managed with
 `pg_ctl`, with its socket/port set in `postgresql.conf` so plain `pg_ctl start`
 reuses the same endpoint. Export the usual `PGFX_TEST_*` connection variables.

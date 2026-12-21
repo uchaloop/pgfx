@@ -6,6 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/fx"
 )
 
@@ -13,152 +17,413 @@ func makeValidConfig() Config {
 	return Config{Host: "127.0.0.1:5432", Database: "app", TLS: TLSConfig{Mode: "disable"}}
 }
 
+func makeTestPool(t *testing.T, cfg Config, opts ...Option) *pgxpool.Pool {
+	t.Helper()
+	pool, err := openTestPool(t, t.Context(), cfg, opts...)
+	require.NoError(t, err)
+
+	return pool
+}
+
 // TestMultiplePoolsAreDistinct checks that named and default connections have
 // independent identities before their pools start.
 func TestMultiplePoolsAreDistinct(t *testing.T) {
-	primaryCfg := Config{Host: "primary:5432", Database: "app", TLS: TLSConfig{Mode: "disable"}}
-	replicaCfg := Config{Host: "replica:5432", Database: "app", TLS: TLSConfig{Mode: "disable"}}
+	var primary, replica, analytics *pgxpool.Pool
 
-	var primary, replica, analytics *DB
 	app := fx.New(
 		fx.NopLogger,
-		fx.Supply(primaryCfg),
-		fx.Supply(fx.Annotate(replicaCfg, fx.ResultTags(`name:"replica"`))),
-		fx.Supply(fx.Annotate(makeValidConfig(), fx.ResultTags(`name:"analytics"`))),
-		MakeModule(),
-		MakeModuleFor("replica"),
-		MakeModuleFor("analytics"),
-		fx.Invoke(fx.Annotate(
-			func(p, r, a *DB) { primary, replica, analytics = p, r, a },
-			fx.ParamTags(``, `name:"replica"`, `name:"analytics"`),
-		)),
+
+		fx.Supply(
+			Config{Host: "primary:5432", Database: "app", TLS: TLSConfig{Mode: "disable"}},
+		),
+		fx.Supply(
+			fx.Annotate(
+				Config{Host: "replica:5432", Database: "app", TLS: TLSConfig{Mode: "disable"}},
+				fx.ResultTags(`name:"replica"`),
+			),
+		),
+		fx.Supply(
+			fx.Annotate(
+				makeValidConfig(),
+				fx.ResultTags(`name:"analytics"`),
+			),
+		),
+
+		Module,
+		ModuleFor("replica"),
+		ModuleFor("analytics"),
+
+		fx.Invoke(
+			fx.Annotate(
+				func(p, r, a *pgxpool.Pool) {
+					primary, replica, analytics = p, r, a
+				},
+				fx.ParamTags(``, `name:"replica"`, `name:"analytics"`),
+			),
+		),
 	)
-	if err := app.Err(); err != nil {
-		t.Fatalf("build three pools: %v", err)
-	}
+	require.NoError(t, app.Start(t.Context()))
 
-	if primary == nil || replica == nil || analytics == nil {
-		t.Fatal("a pool was not provided")
-	}
+	defer app.Stop(t.Context())
+	require.NotNil(t, primary)
+	require.NotNil(t, replica)
+	require.NotNil(t, analytics)
 
-	if primary == replica || primary == analytics || replica == analytics {
-		t.Fatal("the default and named connection resolved to the same pool")
-	}
+	require.NotSame(t, primary, replica)
+	require.NotSame(t, primary, analytics)
+	assert.NotSame(t, replica, analytics)
 }
 
-// TestMakeModuleBuildsWithoutPassword verifies that optional credentials do not
+// TestModuleBuildsWithoutPassword verifies that optional credentials do not
 // prevent constructing the application before startup.
-func TestMakeModuleBuildsWithoutPassword(t *testing.T) {
-	cfg := Config{Host: "h", Database: "app", TLS: TLSConfig{Mode: "disable"}}
+func TestModuleBuildsWithoutPassword(t *testing.T) {
+	var pool *pgxpool.Pool
 
-	var pool *DB
 	app := fx.New(
 		fx.NopLogger,
-		fx.Supply(cfg),
-		MakeModule(),
-		fx.Invoke(func(p *DB) { pool = p }),
-	)
-	if err := app.Err(); err != nil {
-		t.Fatalf("passwordless build: %v", err)
-	}
 
-	if pool.Pool != nil {
-		t.Fatal("pool published before successful start")
-	}
+		fx.Supply(
+			Config{Host: "h", Database: "app", TLS: TLSConfig{Mode: "disable"}},
+		),
+
+		Module,
+
+		fx.Invoke(
+			func(p *pgxpool.Pool) {
+				pool = p
+			},
+		),
+	)
+	require.NoError(t, app.Start(t.Context()))
+
+	defer app.Stop(t.Context())
+	assert.NotNil(t, pool)
 }
 
-// TestMakeModuleRequiresConfig verifies the graph fails when no Config is provided.
-func TestMakeModuleRequiresConfig(t *testing.T) {
-	err := fx.ValidateApp(
+// TestModuleRequiresConfig verifies the graph fails when no Config is provided.
+func TestModuleRequiresConfig(t *testing.T) {
+	testApp := fx.New(
 		fx.NopLogger,
-		MakeModule(),
-		fx.Invoke(func(*DB) {}),
+
+		Module,
+
+		fx.Invoke(
+			func(*pgxpool.Pool) {},
+		),
 	)
-	if err == nil {
-		t.Fatal("expected ValidateApp to fail without a Config")
-	}
+	assert.Error(t, testApp.Start(t.Context()))
 }
 
-func TestMakeModuleCancelledStartDoesNotAllocatePool(t *testing.T) {
-	var lifecycle capturedLifecycle
-	db, err := makeLifecycleDB(makeValidConfig(), &lifecycle, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := lifecycle.hooks[0].OnStart(ctx); !errors.Is(err, context.Canceled) || db.Pool != nil {
-		t.Fatalf("cancelled start: %v pool=%v", err, db.Pool)
-	}
-}
-
-type capturedLifecycle struct{ hooks []fx.Hook }
-
-func (l *capturedLifecycle) Append(hook fx.Hook) { l.hooks = append(l.hooks, hook) }
-
-func TestMakeModuleEarlierHookFailureDoesNotAllocatePool(t *testing.T) {
-	errExpected := errors.New("earlier hook failed")
-	var db *DB
-	app := fx.New(
-		fx.NopLogger,
-		fx.Supply(makeValidConfig()),
-		MakeModule(),
-		fx.Invoke(func(lifecycle fx.Lifecycle) {
-			lifecycle.Append(fx.Hook{OnStart: func(context.Context) error { return errExpected }})
-		}),
-		fx.Populate(&db),
-	)
-	if err := app.Err(); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := app.Start(context.Background()); !errors.Is(err, errExpected) {
-		t.Fatalf("Start: %v", err)
-	}
-
-	if err := app.Stop(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-
-	if db.Pool != nil {
-		t.Fatal("pool allocated after an earlier hook failed")
-	}
-}
-
-func TestModuleStartsLazily(t *testing.T) {
+func TestStartupPingSetting(t *testing.T) {
 	unreachable := Config{Host: "127.0.0.1:1", Database: "x", TLS: TLSConfig{Mode: "disable"}}
 
-	for _, tc := range []struct {
-		name      string
-		opts      []Option
+	tests := []struct {
+		name string
+
 		isFailure bool
 	}{
 		{name: "lazy"},
-		{name: "startup ping", opts: []Option{WithStartupPing()}, isFailure: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var lifecycle capturedLifecycle
+		{name: "startup ping", isFailure: true},
+	}
 
-			db, err := makeLifecycleDB(unreachable, &lifecycle, nil, nil, tc.opts...)
-			if err != nil {
-				t.Fatal(err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+
+			var pool *pgxpool.Pool
+
+			cfg := unreachable
+			cfg.IsStartupPingEnabled = tt.isFailure
+			app := fx.New(
+				fx.NopLogger,
+
+				fx.Supply(
+					cfg,
+				),
+
+				Module,
+
+				fx.Populate(
+					&pool,
+				),
+			)
+			err := app.Start(t.Context())
+			if err == nil {
+				defer app.Stop(t.Context())
 			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-
-			err = lifecycle.hooks[0].OnStart(ctx)
-			if (err != nil) != tc.isFailure {
-				t.Fatalf("OnStart: %v", err)
-			}
-
-			if !tc.isFailure && db.Pool == nil {
-				t.Fatal("lazy start did not publish the pool")
-			}
-
-			if err := lifecycle.hooks[0].OnStop(ctx); err != nil {
-				t.Fatal(err)
-			}
+			assert.Equal(t, tt.isFailure, (err != nil))
 		})
+	}
+}
+
+func openTestPool(
+	t testing.TB,
+	ctx context.Context,
+	cfg Config,
+	opts ...Option,
+) (*pgxpool.Pool, error) {
+	t.Helper()
+	var pool *pgxpool.Pool
+
+	app := fx.New(
+		fx.NopLogger,
+
+		fx.Supply(
+			cfg,
+		),
+
+		Module,
+		Options(opts...),
+
+		fx.Populate(
+			&pool,
+		),
+	)
+	err := app.Start(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	t.Cleanup(func() {
+		assert.NoError(t, app.Stop(context.Background()))
+	})
+
+	return pool, nil
+}
+
+func TestPoolActivatedWithoutConsumer(t *testing.T) {
+	cfg := makeValidConfig()
+	cfg.IsStartupPingEnabled = true
+	errFailure := errors.New("startup failure")
+	app := fx.New(
+		fx.NopLogger,
+
+		fx.Supply(
+			cfg,
+		),
+
+		Module,
+		Options(WithPoolConfig(func(poolCfg *pgxpool.Config) {
+			poolCfg.BeforeConnect = func(context.Context, *pgx.ConnConfig) error { return errFailure }
+		})),
+	)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	require.ErrorIs(t, app.Start(ctx), errFailure)
+}
+
+func TestNativeFxIsolation(t *testing.T) {
+	opts := fx.Options(
+		fx.NopLogger,
+
+		fx.Supply(
+			makeValidConfig(),
+		),
+
+		Module,
+	)
+	var a, b *pgxpool.Pool
+
+	first := fx.New(
+		opts,
+		fx.Populate(
+			&a,
+		),
+	)
+	second := fx.New(
+		opts,
+		fx.Populate(
+			&b,
+		),
+	)
+	for _, app := range []*fx.App{first, second} {
+		require.NoError(t, app.Start(t.Context()))
+		t.Cleanup(func() {
+			assert.NoError(t, app.Stop(context.Background()))
+		})
+	}
+
+	require.NotNil(t, a)
+	require.NotNil(t, b)
+	assert.NotSame(t, a, b)
+}
+
+func TestPoolOptionsByName(t *testing.T) {
+	type label string
+	type pools struct {
+		fx.In
+
+		Primary *pgxpool.Pool
+		Replica *pgxpool.Pool `name:"replica"`
+		Other   *pgxpool.Pool `name:"other"`
+	}
+
+	const key = "pgfx.test_label"
+
+	var got pools
+
+	opts := make([]Option, 2)
+	app := fx.New(
+		fx.NopLogger,
+
+		fx.Supply(
+			makeValidConfig(),
+			label("read"),
+			fx.Annotate(
+				makeValidConfig(),
+				fx.ResultTags(`name:"replica"`),
+			),
+			fx.Annotate(
+				makeValidConfig(),
+				fx.ResultTags(`name:"other"`),
+			),
+		),
+
+		Module,
+		Options(WithRuntimeParam(key, "first"), nil, WithRuntimeParam(key, "write")),
+		ModuleFor("replica"),
+		ModuleFor("other"),
+
+		fx.Provide(
+			fx.Annotate(
+				func(value label) []Option {
+					opts[0] = WithRuntimeParam(key, string(value))
+
+					return opts[:1]
+				},
+				fx.ResultTags(`name:"replica"`),
+			),
+		),
+
+		fx.Invoke(
+			func(in pools) { got = in },
+		),
+	)
+	require.NoError(t, app.Start(t.Context()))
+	defer func() { assert.NoError(t, app.Stop(t.Context())) }()
+
+	assert.Equal(t, "write", got.Primary.Config().ConnConfig.RuntimeParams[key])
+	assert.Equal(t, "read", got.Replica.Config().ConnConfig.RuntimeParams[key])
+	assert.NotContains(t, got.Other.Config().ConnConfig.RuntimeParams, key)
+	assert.Nil(t, opts[1])
+}
+
+func TestDuplicatePoolOptions(t *testing.T) {
+	tests := []struct {
+		name string
+		pool string
+	}{
+		{name: "default", pool: Default},
+		{name: "named", pool: "replica"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			app := fx.New(
+				fx.NopLogger,
+
+				OptionsFor(tt.pool),
+				OptionsFor(tt.pool, WithName("duplicate")),
+			)
+
+			require.ErrorContains(t, app.Err(), "already provided")
+		})
+	}
+}
+
+func TestPoolOptionsSnapshot(t *testing.T) {
+	const key = "pgfx.test_label"
+
+	opts := []Option{WithName("ignored"), WithRuntimeParam(key, "original")}
+	shared := fx.Options(
+		ModuleFor("replica"),
+		OptionsFor("replica", opts...),
+	)
+	opts[1] = WithRuntimeParam(key, "changed")
+
+	for _, name := range []string{"first", "second"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var pool *pgxpool.Pool
+
+			app := fx.New(
+				fx.NopLogger,
+
+				fx.Supply(
+					fx.Annotate(
+						makeValidConfig(),
+						fx.ResultTags(`name:"replica"`),
+					),
+				),
+
+				shared,
+
+				fx.Invoke(
+					fx.Annotate(
+						func(db *pgxpool.Pool) { pool = db },
+						fx.ParamTags(`name:"replica"`),
+					),
+				),
+			)
+			require.NoError(t, app.Start(t.Context()))
+			defer func() { assert.NoError(t, app.Stop(t.Context())) }()
+
+			assert.Equal(t, "replica", Name(pool))
+			assert.Equal(t, "original", pool.Config().ConnConfig.RuntimeParams[key])
+		})
+	}
+}
+
+func TestPoolConsumerOrder(t *testing.T) {
+	var (
+		pool      *pgxpool.Pool
+		isStopped bool
+	)
+
+	consumer := fx.Module(
+		"consumer",
+
+		fx.Invoke(
+			func(lc fx.Lifecycle, p *pgxpool.Pool, h *Ping) {
+				pool = p
+				lc.Append(fx.StopHook(func() {
+					isStopped = true
+					if _, ok := poolStates.Load(pool); !ok {
+						assert.Fail(t, "pool closed before consumer")
+					}
+
+					assert.Same(t, pool, h.pool)
+				}))
+			},
+		),
+	)
+	app := fx.New(
+		fx.NopLogger,
+
+		fx.Supply(
+			makeValidConfig(),
+		),
+
+		Module,
+
+		consumer,
+	)
+	require.NoError(t, app.Start(t.Context()))
+	require.NoError(t, app.Stop(t.Context()))
+	_, ok := poolStates.Load(pool)
+	assert.False(t, ok)
+	assert.True(t, isStopped)
+}
+
+func BenchmarkPoolMetadata(b *testing.B) {
+	p := new(pgxpool.Pool)
+	poolStates.Store(p, &connState{name: "test"})
+	defer poolStates.Delete(p)
+	b.ReportAllocs()
+	for b.Loop() {
+		if Name(p) != "test" || BreakerFor(p) != nil {
+			b.Fatal("unexpected state")
+		}
 	}
 }

@@ -12,9 +12,28 @@ func TestDocumentationExamples(t *testing.T) {
 		t.Skip("PGFX_TEST_HOST is not set")
 	}
 
-	t.Run("optional row", func(t *testing.T) { ExampleDB_FetchOptionalRow() })
-	t.Run("row buffer", func(t *testing.T) { ExampleDB_FetchRowsInto() })
-	t.Run("value buffer", func(t *testing.T) { ExampleDB_FetchValuesInto() })
-	t.Run("transaction value", func(t *testing.T) { ExampleDB_TransactionValue() })
-	t.Run("page", func(t *testing.T) { ExampleDB_FetchPage() })
+	tests := []struct {
+		name string
+		run  func()
+	}{
+		{name: "row", run: ExampleFetchRow},
+		{name: "rows", run: ExampleFetchRows},
+		{name: "value", run: ExampleFetchValue},
+		{name: "values", run: ExampleFetchValues},
+		{name: "optional row", run: ExampleFetchOptionalRow},
+		{name: "page", run: ExampleFetchPage},
+		{name: "cursor", run: ExampleFetchCursor},
+		{name: "batch", run: ExampleQueueValues},
+		{name: "transactional batch", run: ExampleQueueExecOne},
+		{name: "transaction", run: ExampleBeginValue},
+		{name: "savepoint", run: Example_nestedTransaction},
+		{name: "metrics", run: ExampleWithQueryMetrics},
+		{name: "fallback", run: ExampleReadWithFallback},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.run()
+		})
+	}
 }
