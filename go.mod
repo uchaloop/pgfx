@@ -6,7 +6,7 @@ require (
 	github.com/exaring/otelpgx v0.12.0
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/stretchr/testify v1.12.1
-	github.com/uchaloop/confmaker/v3 v3.0.0
+	github.com/uchaloop/confmaker/v3 v3.1.0
 	github.com/uchaloop/secret/v2 v2.2.0
 	github.com/uchaloop/validate v0.1.0
 	go.opentelemetry.io/otel/sdk v1.46.0
