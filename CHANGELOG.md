@@ -7,6 +7,8 @@ and this module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-21
+
 ### Changed
 
 - Lower the minimum Go version for the library from 1.27.0 to 1.26.0.
@@ -25,8 +27,9 @@ and this module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   and `page.Limits` with application-level parsing, defaults and size limits.
 - **Breaking**. Replace `MakeModule` and `MakeModuleFor` with `Module` and
   `ModuleFor(name)`. Supply options separately via `Options`, `OptionsFor` or
-  a matching `[]pgfx.Option` provider. Inject native `*pgxpool.Pool` through Fx. Register database
-  modules before consumers so consumers stop first. Tests use `pgfxtest.Pool`
+  a matching `[]pgfx.Option` provider. Inject native `*pgxpool.Pool` through Fx.
+  Register database modules before consumers so consumers stop first.
+  Tests use `pgfxtest.Pool`
   or `pgfxtest.PoolWithConfig` in place of `MakeDB`.
 - **Breaking**. Replace methods on `*pgfx.DB` and `*pgfx.Tx` with package
   functions accepting a pool or `pgx.Tx`. Use `BeginValue` for transactions
@@ -42,7 +45,7 @@ and this module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   of `IsSQLState` and individual SQLSTATE predicates. Removed `ErrNoConnState`.
 - **Breaking**. Pass `page.Bounds` and named arguments to `FetchPage` and
   `FetchPageWithFallback`. Both return `([]T, int64, error)`. `MakeBounds`
-  takes int64 values. Remove
+  takes `int64` values. Remove
   `LIMIT @limit OFFSET @offset` and dynamic `ORDER BY @order` from queries.
   pgfx appends these clauses after rewriting filters with `pgx.StrictNamedArgs`.
   Use named filters only. Positional placeholders are no longer rejected.
@@ -456,7 +459,8 @@ This release contains breaking API changes.
   stack - its only config-surface dependency is the zero-dep
   `github.com/uchaloop/secret` module for the masked password.
 
-[Unreleased]: https://github.com/uchaloop/pgfx/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/uchaloop/pgfx/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/uchaloop/pgfx/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/uchaloop/pgfx/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/uchaloop/pgfx/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/uchaloop/pgfx/compare/v0.14.0...v0.15.0
