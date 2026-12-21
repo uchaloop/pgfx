@@ -8,7 +8,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/uchaloop/confmaker/v3 v3.0.0
 	github.com/uchaloop/secret/v2 v2.2.0
-	github.com/uchaloop/validate v0.1.0
+	github.com/uchaloop/validate v1.0.0
 	go.opentelemetry.io/otel/sdk v1.46.0
 	go.opentelemetry.io/otel/trace v1.46.0
 	go.uber.org/fx v1.24.0

@@ -30,8 +30,8 @@ github.com/uchaloop/confmaker/v3 v3.0.0 h1:swrpo6YDMjhTCs+gvnIZpyd/zNWCLrseoU5mH
 github.com/uchaloop/confmaker/v3 v3.0.0/go.mod h1:PW+qIkqmJ6NSC1ehbN0GZQub5cURNscXGFp6bsNznwU=
 github.com/uchaloop/secret/v2 v2.2.0 h1:b4mTO0skew6f9tQ66F9O88av4C9p01CDyfIHGRxnHoA=
 github.com/uchaloop/secret/v2 v2.2.0/go.mod h1:X+8TDiR5C3nUCP9tIWWEIJTA/uUFNwth5Er205VaxGE=
-github.com/uchaloop/validate v0.1.0 h1:lwcnFtHl0Kyviz1vTOTmBWj5Xu5j+NC8yoLUt/eSHY8=
-github.com/uchaloop/validate v0.1.0/go.mod h1:6GbN7UKDj1ascOcC1JpCIMmPXvDC62c8Hm0yT/2Osbk=
+github.com/uchaloop/validate v1.0.0 h1:olEnubE1rvO0etGbQpgB7TEQbFjmPb5PjWdyB0lXxPc=
+github.com/uchaloop/validate v1.0.0/go.mod h1:D5sPO+cs51kmsN7sjps94nOq2gG/5HOAVXd/6x+S4gw=
 go.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=
 go.opentelemetry.io/auto/sdk v1.2.1/go.mod h1:KRTj+aOaElaLi+wW1kO/DZRXwkF4C5xPbEe3ZiIhN7Y=
 go.opentelemetry.io/otel v1.46.0 h1:FHt5/CDyVxi/8IM1CH7VE/rRgq3kLHa2mSTVMO8AWyc=
