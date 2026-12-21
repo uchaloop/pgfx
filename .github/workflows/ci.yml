@@ -2,19 +2,22 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/**']
   pull_request:
-    branches: [main]
+    branches: [main, 'release/**']
+  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref_type == 'branch' }}
 
 env:
   GOWORK: 'off'
+  GOTOOLCHAIN: local
 
 defaults:
   run:
@@ -23,7 +26,74 @@ defaults:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: go.sum
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Check Go directives
+        env:
+          DEPENDABOT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]' }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          for file in go.mod; do
+            module=$(go mod edit -json "$file")
+            if jq -e 'has("Toolchain")' <<< "$module" >/dev/null; then
+              echo "::error file=$file::Remove the toolchain directive from this library module."
+              exit 1
+            fi
+
+            if [ "$DEPENDABOT_PR" = true ]; then
+              git show "$BASE_SHA:$file" > "$RUNNER_TEMP/base.mod"
+              before=$(go mod edit -json "$RUNNER_TEMP/base.mod" | jq -er '.Go')
+              after=$(jq -er '.Go' <<< "$module")
+              if [ "$before" != "$after" ]; then
+                echo "::error file=$file::Dependabot changed the minimum Go version from $before to $after."
+                exit 1
+              fi
+            fi
+          done
+
+      - name: Check module files
+        run: go mod tidy -diff
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: |
+          go vet ./...
+          go vet -tags=integration ./...
+
+      - name: Install Staticcheck
+        run: go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+
+      - name: Staticcheck
+        run: |
+          staticcheck ./...
+          staticcheck -tags=integration ./...
+
+      - name: Test
+        run: go test -count=1 -race -cover -timeout=3m ./...
+
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     services:
       postgres:
         image: postgres:17-alpine
@@ -51,40 +121,28 @@ jobs:
           --health-retries 5
 
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
         with:
-          go-version-file: go.mod
+          persist-credentials: false
 
-      - name: Check formatting
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: go.sum
+
+      - name: Log PostgreSQL image digests
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          POSTGRES_CONTAINER_B: ${{ job.services.postgres_b.id }}
         run: |
-          unformatted=$(gofmt -l .)
-          if [ -n "$unformatted" ]; then
-            echo "These files are not gofmt-ed:"
-            echo "$unformatted"
-            exit 1
-          fi
-
-      - name: Check module files
-        run: go mod tidy -diff
-
-      - name: Vet
-        run: |
-          go vet ./...
-          go vet -tags=integration ./...
-
-      - name: Install Staticcheck
-        run: go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
-
-      - name: Staticcheck
-        run: |
-          staticcheck ./...
-          staticcheck -tags=integration ./...
-
-      - name: Test
-        run: go test -count=1 -race -timeout=5m ./...
+          log_image() {
+            local image
+            image=$(docker container inspect --format '{{.Image}}' "$2")
+            docker image inspect --format '{{json .RepoDigests}}' "$image" |
+              jq -er --arg service "$1" '.[]? | "\($service): \(.)"'
+          }
+          log_image postgres "$POSTGRES_CONTAINER"
+          log_image postgres_b "$POSTGRES_CONTAINER_B"
 
       - name: Integration test
         env:
@@ -93,18 +151,23 @@ jobs:
           PGFX_TEST_DATABASE: pgfx_test
           PGFX_TEST_USER: postgres
           PGFX_TEST_PASSWORD: postgres
-        run: go test -count=1 -race -timeout=5m -tags=integration ./...
-
-      - name: Two-instance sharding test
-        env:
-          PGFX_TEST_HOST: localhost:5432
-          PGFX_TEST_HOST_B: localhost:5433
-          PGFX_TEST_DATABASE: pgfx_test
-          PGFX_TEST_USER: postgres
-          PGFX_TEST_PASSWORD: postgres
         run: |
-          go test -count=1 -race -timeout=5m -tags=integration -run '^(TestRouterTwoInstancesIntegration|TestWriteConvergesWithVersion)$' -json ./shard | tee "$RUNNER_TEMP/shard-results.jsonl"
-          jq -se 'any(.[]; .Action == "pass" and .Test == "TestRouterTwoInstancesIntegration") and any(.[]; .Action == "pass" and .Test == "TestWriteConvergesWithVersion")' "$RUNNER_TEMP/shard-results.jsonl"
+          go test -count=1 -race -timeout=5m -tags=integration -json ./... | tee "$RUNNER_TEMP/postgres.jsonl"
+          jq -se '
+            "github.com/uchaloop/pgfx" as $root |
+            [
+              [$root, "TestDocumentationExamples"],
+              [$root, "TestBreakerNetworkTimeoutIntegration"],
+              [$root, "TestPingPoolRecovery"],
+              [$root + "/shard", "TestRouterTwoInstancesIntegration"],
+              [$root + "/shard", "TestWriteConvergesWithVersion"]
+            ] as $required |
+            [.[] | select(.Action == "pass") | [.Package, .Test]] as $passed |
+            ($required - $passed) as $missing |
+            if ($missing | length) == 0 then true
+            else error("Missing successful tests: \($missing)")
+            end
+          ' "$RUNNER_TEMP/postgres.jsonl"
 
       - name: Sharding examples and Docker recovery
         env:
@@ -117,9 +180,19 @@ jobs:
         run: |
           go test -count=1 -race -timeout=2m -tags=integration -json ./examples/sharding | tee "$RUNNER_TEMP/shard-example-results.jsonl"
           jq -se '
-            ["TestItemTransaction", "TestItemMigration", "TestPartitionPartialSuccess", "TestFxShards", "TestShardDockerRecovery"] as $required |
-            [.[] | select(.Action == "pass") | .Test] as $passed |
-            ($required - $passed | length) == 0
+            "github.com/uchaloop/pgfx/examples/sharding" as $root |
+            [
+              [$root, "TestItemTransaction"],
+              [$root, "TestItemMigration"],
+              [$root, "TestPartitionPartialSuccess"],
+              [$root, "TestFxShards"],
+              [$root, "TestShardDockerRecovery"]
+            ] as $required |
+            [.[] | select(.Action == "pass") | [.Package, .Test]] as $passed |
+            ($required - $passed) as $missing |
+            if ($missing | length) == 0 then true
+            else error("Missing successful tests: \($missing)")
+            end
           ' "$RUNNER_TEMP/shard-example-results.jsonl"
           go run ./examples/sharding
 
@@ -133,18 +206,28 @@ jobs:
       PGFX_TEST_PASSWORD: postgres
       PGFX_HEALTH_PG_CTL: /usr/lib/postgresql/17/bin/pg_ctl
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
         with:
-          go-version-file: go.mod
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: go.sum
 
       - name: Install PostgreSQL 17
         timeout-minutes: 5
         run: |
-          sudo install -d /usr/share/postgresql-common/pgdg
-          sudo curl --fail --show-error --silent --location --retry 3 --max-time 60 \
-            https://www.postgresql.org/media/keys/ACCC4CF8.asc \
-            -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+          key="$RUNNER_TEMP/pgdg.asc"
+          curl --fail --show-error --silent --location --retry 3 --max-time 60 \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "$key"
+          fingerprint=$(gpg --batch --show-keys --with-colons "$key" |
+            awk -F: '$1 == "pub" { primary = 1 } $1 == "fpr" && primary { print $10; primary = 0 }')
+          if [ "$fingerprint" != B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8 ]; then
+            echo "::error::Unexpected PostgreSQL repository signing key."
+            exit 1
+          fi
+          sudo install -D -m 0644 "$key" /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
           echo 'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' | sudo tee /etc/apt/sources.list.d/pgfx-pgdg.list
           sudo apt-get update
           sudo apt-get install -y postgresql-17
@@ -166,7 +249,18 @@ jobs:
       - name: Test restart and recovery
         run: |
           go test -count=1 -race -tags=integration -timeout=5m -run '^(TestPingPostgresRestart|TestBreakerPostgresRestart)$' -json . | tee "$RUNNER_TEMP/health-results.jsonl"
-          jq -se 'any(.[]; .Action == "pass" and .Test == "TestPingPostgresRestart") and any(.[]; .Action == "pass" and .Test == "TestBreakerPostgresRestart")' "$RUNNER_TEMP/health-results.jsonl"
+          jq -se '
+            "github.com/uchaloop/pgfx" as $root |
+            [
+              [$root, "TestPingPostgresRestart"],
+              [$root, "TestBreakerPostgresRestart"]
+            ] as $required |
+            [.[] | select(.Action == "pass") | [.Package, .Test]] as $passed |
+            ($required - $passed) as $missing |
+            if ($missing | length) == 0 then true
+            else error("Missing successful tests: \($missing)")
+            end
+          ' "$RUNNER_TEMP/health-results.jsonl"
 
       - name: Stop disposable cluster
         if: always()
@@ -177,7 +271,7 @@ jobs:
 
       - name: Upload failure diagnostics
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: health-restart-diagnostics
           path: |
