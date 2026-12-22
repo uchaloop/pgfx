@@ -20,3 +20,35 @@ Feature: PostgreSQL transaction boundaries
     When the BeginValue callback returns error E
     Then the child transaction is rolled back and the method returns zero and E
     And the outer transaction remains open
+
+  # TestPostgresIntegration
+  Scenario: Commit and roll back through a live pool
+    Given a pool that answers Ping and SELECT 1
+    When the caller commits one transaction and rolls back another
+    Then the row counts reflect only committed changes and the rollback error is preserved
+
+  # TestBeginValuePostgres
+  Scenario: Discard a value when commit fails
+    Given a deferred unique constraint
+    When a callback inserts duplicate IDs and returns 99 without an error
+    Then BeginTxValue returns zero and a unique violation at commit
+
+  # TestBeginValuePostgres
+  Scenario: Preserve a panic after rollback
+    Given a table containing only ID 0
+    When the callback inserts ID 1 and panics
+    Then the caller recovers the original panic value
+    And only ID 0 remains in the table
+
+  # TestBeginValuePostgres
+  Scenario: Roll back a failed outer callback
+    Given a table containing only ID 0
+    When the callback writes a row and returns 99 with an error
+    Then the result is zero and the original error is preserved
+    And only ID 0 remains in the table
+
+  # TestBeginValuePostgres
+  Scenario: Skip the callback when begin fails
+    Given an already canceled context
+    When the caller starts a transaction
+    Then the callback is never invoked and the result is zero with a cancellation error

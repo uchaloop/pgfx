@@ -432,10 +432,10 @@ func TestConfigTLSFallbackServerName(t *testing.T) {
 		serverName string
 		want       []string
 	}{
-		{"verify-full", "", []string{"first.example", "second.example"}},
-		{"verify-full", "db.internal", []string{"db.internal", "db.internal"}},
-		{"prefer", "db.internal", []string{"db.internal", "", "db.internal", ""}},
-		{"allow", "db.internal", []string{"", "db.internal", "", "db.internal"}},
+		{mode: "verify-full", want: []string{"first.example", "second.example"}},
+		{mode: "verify-full", serverName: "db.internal", want: []string{"db.internal", "db.internal"}},
+		{mode: "prefer", serverName: "db.internal", want: []string{"db.internal", "", "db.internal", ""}},
+		{mode: "allow", serverName: "db.internal", want: []string{"", "db.internal", "", "db.internal"}},
 	}
 
 	for _, tt := range tests {
@@ -534,11 +534,17 @@ func TestConnectTimeout(t *testing.T) {
 		timeout time.Duration
 		want    time.Duration
 	}{
-		{"environment", "1", "", 0, time.Second},
-		{"service", "1", "app", 0, 3 * time.Second},
-		{"override environment", "1", "", 1500 * time.Millisecond, 1500 * time.Millisecond},
-		{"override service", "1", "app", 150 * time.Millisecond, 150 * time.Millisecond},
-		{"override invalid environment", "bad", "", time.Second, time.Second},
+		{name: "environment", env: "1", want: time.Second},
+		{name: "service", env: "1", service: "app", want: 3 * time.Second},
+		{name: "override environment", env: "1", timeout: 1500 * time.Millisecond, want: 1500 * time.Millisecond},
+		{
+			name:    "override service",
+			env:     "1",
+			service: "app",
+			timeout: 150 * time.Millisecond,
+			want:    150 * time.Millisecond,
+		},
+		{name: "override invalid environment", env: "bad", timeout: time.Second, want: time.Second},
 	}
 
 	for _, tt := range tests {

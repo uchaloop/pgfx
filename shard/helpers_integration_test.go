@@ -129,10 +129,15 @@ func TestPaginationDisconnect(t *testing.T) {
 	const query = " FROM generate_series(1, @last::int) AS items(id) ORDER BY id"
 
 	tests := []struct {
-		name string
-		at   int
+		name     string
+		at       int
+		isCursor bool
+		offset   int64
+		want     []item
 	}{
-		{"page", 1}, {"count", 2}, {"cursor", 1},
+		{name: "page", at: 1, want: []item{{ID: 1}, {ID: 2}}},
+		{name: "count", at: 2, offset: 20, want: []item{}},
+		{name: "cursor", at: 1, isCursor: true, want: []item{{ID: 1}, {ID: 2}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -145,28 +150,29 @@ func TestPaginationDisconnect(t *testing.T) {
 			router := makeRouter(t, dbs, makeLayout(t, 1, 1, "a:m|r", "a:0"))
 			args := pgx.NamedArgs{"last": 7}
 			ctx := t.Context()
-			if tt.name == "cursor" {
+			if tt.isCursor {
 				cursor := func(v item) int64 { return v.ID }
-				list, next, more, err := shard.FetchCursor(ctx, router, 0, "SELECT id"+query, args, 2, cursor)
+				list, next, isMore, err := shard.FetchCursor(
+					ctx,
+					router,
+					0,
+					"SELECT id"+query,
+					args,
+					2,
+					cursor,
+				)
 				require.NoError(t, err)
-				require.Equal(t, []item{{1}, {2}}, list)
+				require.Equal(t, tt.want, list)
 				require.EqualValues(t, 2, next)
-				require.True(t, more)
+				require.True(t, isMore)
 			} else {
-				bounds := page.Bounds{Limit: 2}
-				if tt.name == "count" {
-					bounds.Offset = 20
-				}
+				bounds := page.Bounds{Limit: 2, Offset: tt.offset}
 				const sql = "SELECT id, count(*) OVER () AS total" + query
 
 				list, total, err := shard.FetchPage[item](ctx, router, 0, sql, args, bounds)
 				require.NoError(t, err)
 				require.EqualValues(t, 7, total)
-				if tt.name == "count" {
-					require.Empty(t, list)
-				} else {
-					require.Equal(t, []item{{1}, {2}}, list)
-				}
+				require.Equal(t, tt.want, list)
 			}
 			require.Equal(t, tt.at, tracer.calls)
 			_, _, err := pgfx.BreakerFor(primary).Attempt(ctx)
@@ -210,41 +216,76 @@ func BenchmarkShardPagination(b *testing.B) {
 
 	args := pgx.NamedArgs{"last": 7}
 	cursor := func(row record) int64 { return row.ID }
-	for _, mode := range []string{"primary", "fallback"} {
-		primary := testPool(b, cfg, pgfx.WithName("m"))
-		replica := testPool(b, cfg, pgfx.WithName("r"))
-		dbs := map[string]*pgxpool.Pool{"m": primary, "r": replica}
-		router := makeRouter(b, dbs, makeLayout(b, 1, 1, "a:m|r", "a:0"))
-		if mode == "fallback" {
-			primary.Close()
-		}
-		for _, kind := range []string{"page", "cursor"} {
-			run := func() {
-				var err error
+	tests := []struct {
+		name       string
+		isFallback bool
+		isCursor   bool
+	}{
+		{name: "primary/page"},
+		{name: "primary/cursor", isCursor: true},
+		{name: "fallback/page", isFallback: true},
+		{name: "fallback/cursor", isFallback: true, isCursor: true},
+	}
 
-				if kind == "page" {
-					const sql = "SELECT id, count(*) OVER () AS total" + query
+	for _, tt := range tests {
+		prepare := func(b *testing.B) func() error {
+			primary := testPool(b, cfg, pgfx.WithName("m"))
+			replica := testPool(b, cfg, pgfx.WithName("r"))
+			dbs := map[string]*pgxpool.Pool{"m": primary, "r": replica}
+			router := makeRouter(b, dbs, makeLayout(b, 1, 1, "a:m|r", "a:0"))
+			if tt.isFallback {
+				primary.Close()
+			}
 
-					_, _, err = shard.FetchPage[record](b.Context(), router, 0, sql, args, page.Bounds{Limit: 2})
-				} else {
-					_, _, _, err = shard.FetchCursor(b.Context(), router, 0, "SELECT id"+query, args, 2, cursor)
+			ctx := b.Context()
+
+			return func() error {
+				if tt.isCursor {
+					if _, _, _, err := shard.FetchCursor(
+						ctx,
+						router,
+						0,
+						"SELECT id"+query,
+						args,
+						2,
+						cursor,
+					); err != nil {
+						return err
+					}
+
+					return nil
 				}
-				if err != nil {
-					panic(err)
+
+				const sql = "SELECT id, count(*) OVER () AS total" + query
+
+				if _, _, err := shard.FetchPage[record](ctx, router, 0, sql, args, page.Bounds{Limit: 2}); err != nil {
+					return err
+				}
+
+				return nil
+			}
+		}
+
+		b.Run(tt.name, func(b *testing.B) {
+			run := prepare(b)
+			for b.Loop() {
+				if err := run(); err != nil {
+					b.Fatal(err)
 				}
 			}
-			b.Run(mode+"/"+kind, func(b *testing.B) {
-				for b.Loop() {
-					run()
+		})
+		b.Run(tt.name+"/parallel", func(b *testing.B) {
+			run := prepare(b)
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					if err := run(); err != nil {
+						b.Error(err)
+
+						return
+					}
 				}
 			})
-			b.Run(mode+"/"+kind+"/parallel", func(b *testing.B) {
-				b.RunParallel(func(pb *testing.PB) {
-					for pb.Next() {
-						run()
-					}
-				})
-			})
-		}
+		})
 	}
 }

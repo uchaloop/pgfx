@@ -109,7 +109,7 @@ func makeBreaker(cfg BreakerConfig) *Breaker {
 //
 // A nil Breaker (disabled) grants every Attempt and records nothing.
 func (b *Breaker) Attempt(ctx context.Context) (context.Context, *Attempt, error) {
-	if b == nil || b.hasActiveAttempt(ctx) {
+	if b == nil || b.isAttemptActive(ctx) {
 		return ctx, &Attempt{isNested: true}, nil
 	}
 
@@ -210,7 +210,7 @@ func (b *Breaker) currentGeneration() uint64 {
 	return b.generation
 }
 
-func (b *Breaker) hasActiveAttempt(ctx context.Context) bool {
+func (b *Breaker) isAttemptActive(ctx context.Context) bool {
 	attempt, ok := ctx.Value(attemptKey{breaker: b}).(*Attempt)
 
 	return ok && !attempt.isFinished.Load()
@@ -292,7 +292,7 @@ func (t stateTracer) TraceAcquireEnd(ctx context.Context, _ *pgxpool.Pool, data 
 func (t stateTracer) start(ctx context.Context) context.Context {
 	breaker := t.breaker
 
-	decision := &traceDecision{isSuppressed: breaker.hasActiveAttempt(ctx)}
+	decision := &traceDecision{isSuppressed: breaker.isAttemptActive(ctx)}
 	if !decision.isSuppressed {
 		decision.generation = breaker.currentGeneration()
 	}

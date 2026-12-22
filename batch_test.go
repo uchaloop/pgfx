@@ -88,12 +88,12 @@ func TestQueueNilDestination(t *testing.T) {
 		name  string
 		queue func(*pgx.Batch)
 	}{
-		{"row", func(b *pgx.Batch) { QueueRow[warehouse](b, nil, "SELECT") }},
-		{"rows", func(b *pgx.Batch) { QueueRows[warehouse](b, nil, "SELECT") }},
-		{"value", func(b *pgx.Batch) { QueueValue[int](b, nil, "SELECT") }},
-		{"values", func(b *pgx.Batch) { QueueValues[int](b, nil, "SELECT") }},
-		{"optional row", func(b *pgx.Batch) { QueueOptionalRow[warehouse](b, nil, "SELECT") }},
-		{"optional value", func(b *pgx.Batch) { QueueOptionalValue[int](b, nil, "SELECT") }},
+		{name: "row", queue: func(b *pgx.Batch) { QueueRow[warehouse](b, nil, "SELECT") }},
+		{name: "rows", queue: func(b *pgx.Batch) { QueueRows[warehouse](b, nil, "SELECT") }},
+		{name: "value", queue: func(b *pgx.Batch) { QueueValue[int](b, nil, "SELECT") }},
+		{name: "values", queue: func(b *pgx.Batch) { QueueValues[int](b, nil, "SELECT") }},
+		{name: "optional row", queue: func(b *pgx.Batch) { QueueOptionalRow[warehouse](b, nil, "SELECT") }},
+		{name: "optional value", queue: func(b *pgx.Batch) { QueueOptionalValue[int](b, nil, "SELECT") }},
 	}
 
 	for _, tt := range tests {

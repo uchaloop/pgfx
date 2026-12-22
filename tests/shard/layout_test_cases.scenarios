@@ -12,11 +12,17 @@ Feature: Layout configuration and validation
     When the caller parses their text
     Then source, optional target and buckets are preserved and malformed ranges fail
 
-  # TestLayoutConfigEnvShape, TestMakeLayout
-  Scenario: Construct a layout
-    Given three shards with active and migrating ranges over 1024 buckets
-    When the layout is built
-    Then it retains its version and bucket count and lists shards in name order
+  # TestLayoutConfigEnvShape
+  Scenario: Sort the declared shard names
+    Given node3 with a replica followed by node1
+    When MakeLayout builds the layout from text declarations
+    Then Shards lists node1 followed by node3
+
+  # TestMakeLayout
+  Scenario: Retain layout metadata during migration
+    Given version 7 with three shards and active and migrating ranges over 1024 buckets
+    When MakeLayout builds the layout
+    Then its version is 7 and its bucket count is 1024
 
   # TestMakeLayoutRejectsUnnamedNode
   Scenario: Reject an unnamed node even if it owns no buckets
@@ -62,9 +68,10 @@ Feature: Layout configuration and validation
 
   # TestLayoutConfigJSONShape
   Scenario: JSON representation
-    Given a JSON layout with text nodes and ranges
+    Given a version 7 JSON layout assigning buckets 0 through 3 to shard a
     When it is decoded and validated
-    Then the resulting layout preserves the declared routing configuration
+    Then the layout has version 7, four buckets and only shard a
+    And keys 0 and 3 route writes to shard a at their respective buckets
 
   # TestLayoutLimitsAndIdentity
   Scenario: Bound the placement table and preserve shard identity

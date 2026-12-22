@@ -66,23 +66,45 @@ func BenchmarkQueue(b *testing.B) {
 		optionalValue *int64
 	)
 
-	scalars := makeFakeRows([]string{"id"}, []any{int64(7)})
-	list := makeFakeRows([]string{"id"}, []any{int64(7)}, []any{int64(8)})
 	tests := []struct {
 		name  string
 		rows  *fakeRows
 		queue func(*pgx.Batch)
 	}{
-		{"value", scalars, func(batch *pgx.Batch) { QueueValue(batch, &value, "SELECT $1", 7) }},
-		{"row", makeWarehouseRows(7), func(batch *pgx.Batch) { QueueRow(batch, &item, "SELECT $1", 7) }},
-		{"values", list, func(batch *pgx.Batch) { QueueValues(batch, &values, "SELECT $1", 7) }},
-		{"rows", makeWarehouseRows(7, 8), func(batch *pgx.Batch) { QueueRows(batch, &items, "SELECT $1", 7) }},
-		{"optional_value", scalars, func(batch *pgx.Batch) {
-			QueueOptionalValue(batch, &optionalValue, "SELECT $1", 7)
-		}},
-		{"optional_row", makeWarehouseRows(7), func(batch *pgx.Batch) {
-			QueueOptionalRow(batch, &optionalItem, "SELECT $1", 7)
-		}},
+		{
+			name:  "value",
+			rows:  makeFakeRows([]string{"id"}, []any{int64(7)}),
+			queue: func(batch *pgx.Batch) { QueueValue(batch, &value, "SELECT $1", 7) },
+		},
+		{
+			name:  "row",
+			rows:  makeWarehouseRows(7),
+			queue: func(batch *pgx.Batch) { QueueRow(batch, &item, "SELECT $1", 7) },
+		},
+		{
+			name:  "values",
+			rows:  makeFakeRows([]string{"id"}, []any{int64(7)}, []any{int64(8)}),
+			queue: func(batch *pgx.Batch) { QueueValues(batch, &values, "SELECT $1", 7) },
+		},
+		{
+			name:  "rows",
+			rows:  makeWarehouseRows(7, 8),
+			queue: func(batch *pgx.Batch) { QueueRows(batch, &items, "SELECT $1", 7) },
+		},
+		{
+			name: "optional_value",
+			rows: makeFakeRows([]string{"id"}, []any{int64(7)}),
+			queue: func(batch *pgx.Batch) {
+				QueueOptionalValue(batch, &optionalValue, "SELECT $1", 7)
+			},
+		},
+		{
+			name: "optional_row",
+			rows: makeWarehouseRows(7),
+			queue: func(batch *pgx.Batch) {
+				QueueOptionalRow(batch, &optionalItem, "SELECT $1", 7)
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -118,34 +140,50 @@ func BenchmarkFetch(b *testing.B) {
 		rows *fakeRows
 		run  func(Querier) error
 	}{
-		{"value", makeFakeRows([]string{"id"}, []any{int64(7)}), func(q Querier) error {
-			if _, err := FetchValue[int64](ctx, q, "SELECT"); err != nil {
-				return err
-			}
+		{
+			name: "value",
+			rows: makeFakeRows([]string{"id"}, []any{int64(7)}),
+			run: func(q Querier) error {
+				if _, err := FetchValue[int64](ctx, q, "SELECT"); err != nil {
+					return err
+				}
 
-			return nil
-		}},
-		{"values", makeFakeRows([]string{"id"}, []any{int64(7)}, []any{int64(8)}), func(q Querier) error {
-			if _, err := FetchValues[int64](ctx, q, "SELECT"); err != nil {
-				return err
-			}
+				return nil
+			},
+		},
+		{
+			name: "values",
+			rows: makeFakeRows([]string{"id"}, []any{int64(7)}, []any{int64(8)}),
+			run: func(q Querier) error {
+				if _, err := FetchValues[int64](ctx, q, "SELECT"); err != nil {
+					return err
+				}
 
-			return nil
-		}},
-		{"row", makeWarehouseRows(7), func(q Querier) error {
-			if _, err := FetchRow[warehouse](ctx, q, "SELECT"); err != nil {
-				return err
-			}
+				return nil
+			},
+		},
+		{
+			name: "row",
+			rows: makeWarehouseRows(7),
+			run: func(q Querier) error {
+				if _, err := FetchRow[warehouse](ctx, q, "SELECT"); err != nil {
+					return err
+				}
 
-			return nil
-		}},
-		{"rows", makeWarehouseRows(7, 8), func(q Querier) error {
-			if _, err := FetchRows[warehouse](ctx, q, "SELECT"); err != nil {
-				return err
-			}
+				return nil
+			},
+		},
+		{
+			name: "rows",
+			rows: makeWarehouseRows(7, 8),
+			run: func(q Querier) error {
+				if _, err := FetchRows[warehouse](ctx, q, "SELECT"); err != nil {
+					return err
+				}
 
-			return nil
-		}},
+				return nil
+			},
+		},
 	}
 
 	for _, tt := range tests {

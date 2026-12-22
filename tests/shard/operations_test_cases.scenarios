@@ -18,7 +18,7 @@ Feature: Shard operations
   # TestEachLimitWaitsForLastHandler
   Scenario: Traversal waits for the last handler to finish
     Given a traversal of four shards is running with a limit of two
-    And three handlers have succeeded and the fourth is still running
+    When three handlers finish while the fourth is still running
     Then Router.Each has not yet returned
     When the fourth handler succeeds
     Then Router.Each returns nil

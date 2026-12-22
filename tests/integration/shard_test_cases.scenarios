@@ -26,3 +26,34 @@ Feature: Shard transaction boundaries
     Given an open primary breaker and a reachable replica
     When page and cursor queries fail with division by zero
     Then the failure includes the breaker and SQLSTATE 22012 without ErrShardUnavailable
+
+  # TestRouterIntegration
+  Scenario: Write according to bucket state
+    Given a migrating bucket and an active bucket
+    When the router writes both keys and visits all shards
+    Then the migrating write reaches both shards and the active write only one, leaving two rows on a and one on b
+    And the migrating key reads from b
+
+  # TestWriteConvergesWithVersion
+  Scenario: Converge on the newer version
+    Given a migrating item with version-aware writes
+    When version one pauses before the target write and resumes after version two finishes
+    Then both shards retain version two
+
+  # TestFetchIntegration
+  Scenario: Read from the selected shard
+    Given IDs 5 and 9 on shard a and ID 6 on shard b
+    When the caller fetches rows and scalar values by routing key
+    Then each read returns data from the selected shard
+
+  # TestFetchIntegration
+  Scenario: Preserve cardinality semantics
+    Given queries returning zero or multiple rows
+    When the caller uses strict and optional shard reads
+    Then strict reads report missing or excess rows and optional missing results are nil
+
+  # TestFetchIntegration
+  Scenario: Page through a single shard
+    Given two ordered IDs on the selected shard
+    When the caller reads offset and cursor pages
+    Then the total remains two past the end and the cursor advances from ID 5 to ID 9

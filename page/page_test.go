@@ -61,6 +61,7 @@ func TestMakeBoundsRejectsInput(t *testing.T) {
 		{name: "zero page", size: 20},
 		{name: "zero size", number: 1},
 		{name: "negative", number: -1, size: 5},
+		{name: "negative size", number: 1, size: -5},
 		{name: "overflow", number: math.MaxInt64/10 + 2, size: 10},
 	}
 
@@ -326,12 +327,12 @@ func TestMappedOrderCalls(t *testing.T) {
 		want  string
 		err   error
 	}{
-		{"empty", nil, "p.id ASC", nil},
-		{"one", []string{"name"}, "p.name ASC, p.id ASC", nil},
-		{"repeated", []string{"id", "name", "name"}, "p.id ASC, p.name ASC, p.name ASC", nil},
-		{"first", []string{"missing", "name", "id"}, "", page.ErrSort},
-		{"middle", []string{"name", "missing", "id", "other", "name"}, "", page.ErrSort},
-		{"last", []string{"id", "missing"}, "", page.ErrSort},
+		{name: "empty", want: "p.id ASC"},
+		{name: "one", terms: []string{"name"}, want: "p.name ASC, p.id ASC"},
+		{name: "repeated", terms: []string{"id", "name", "name"}, want: "p.id ASC, p.name ASC, p.name ASC"},
+		{name: "first", terms: []string{"missing", "name", "id"}, err: page.ErrSort},
+		{name: "middle", terms: []string{"name", "missing", "id", "other", "name"}, err: page.ErrSort},
+		{name: "last", terms: []string{"id", "missing"}, err: page.ErrSort},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -420,8 +421,8 @@ func BenchmarkSpecMany(b *testing.B) {
 			name string
 			spec func() page.Bounds
 		}{
-			{"keys", func() page.Bounds { return order.SpecMany(10, 20, keys) }},
-			{"mapped", func() page.Bounds { return mapped.SpecMany(10, 20, terms) }},
+			{name: "keys", spec: func() page.Bounds { return order.SpecMany(10, 20, keys) }},
+			{name: "mapped", spec: func() page.Bounds { return mapped.SpecMany(10, 20, terms) }},
 		}
 		for _, tt := range tests {
 			name := fmt.Sprintf("%s/%d", tt.name, count)

@@ -274,15 +274,15 @@ func readPool[T any](
 	ctx context.Context,
 	p *pgxpool.Pool,
 	read func(context.Context, *pgxpool.Pool) (T, error),
-	hasNext bool,
+	isNextAvailable bool,
 ) (T, bool, error) {
 	var zero T
 
 	breaker := BreakerFor(p)
-	if breaker == nil || breaker.hasActiveAttempt(ctx) {
+	if breaker == nil || breaker.isAttemptActive(ctx) {
 		value, err := read(ctx, p)
 		if err != nil {
-			return zero, hasNext && ctx.Err() == nil && IsUnavailable(err), err
+			return zero, isNextAvailable && ctx.Err() == nil && IsUnavailable(err), err
 		}
 
 		return value, false, nil
@@ -290,7 +290,7 @@ func readPool[T any](
 
 	ctx, attempt, err := breaker.begin(ctx)
 	if err != nil {
-		return zero, hasNext, err
+		return zero, isNextAvailable, err
 	}
 
 	defer attempt.Release()
@@ -299,5 +299,5 @@ func readPool[T any](
 	result, isUnavailable := classifyError(err)
 	attempt.finish(result)
 
-	return value, hasNext && isUnavailable, err
+	return value, isNextAvailable && isUnavailable, err
 }

@@ -25,3 +25,137 @@ Feature: PostgreSQL connection fallback
     Given an established PostgreSQL connection with an expired read deadline
     When the adapter reports a ping timeout wrapping a plain error or a closed connection
     Then pgx reports a timeout and the breaker opens without trying the backup pool
+
+  # TestFxLifecycleIntegration
+  Scenario: Manage the pool with Fx
+    Given an application with a PostgreSQL pool
+    When Fx starts and stops
+    Then the pool answers a ping after start and is closed after stop
+
+  # TestFxLifecycleStartFailsWhenPingFails
+  Scenario: Abort startup on a failed ping
+    Given an unreachable endpoint with startup ping enabled
+    When Fx starts
+    Then startup fails and the pool closes
+
+  # TestFxDBConsumerLifecycle
+  Scenario: Keep the pool available to consumers
+    Given a consumer registered after the pool
+    When Fx constructs the consumer and later stops the application
+    Then the consumer receives the pool and its stop hook runs before pool closure
+
+  # TestFxDBLaterStartFailureClosesPool
+  Scenario: Roll back a started pool
+    Given a later start hook that fails
+    When Fx rolls back startup
+    Then the database hook has started and the pool closes
+
+  # TestNativePoolPostgres
+  Scenario: Query through a native pool
+    Given an Fx application providing a pgx pool
+    When BeginTxValue inserts 42 into a temporary table and reads it back
+    Then the transaction returns 42
+
+  # TestPoolSQLStateConnectError
+  Scenario: Extract the connection SQLSTATE
+    Given a nonexistent database
+    When pgconn attempts to connect
+    Then the error matches ConnectError and SQLState returns 3D000
+
+  # TestFxAfterConnectTypes
+  Scenario: Register connection types independently for each pool
+    Given primary and replica pools with separate AfterConnect hooks
+    When connections are acquired before and after resetting each pool
+    Then both pools decode the registered enum array
+    And each connection retains its own application name
+
+  # TestFxAfterConnectFailure
+  Scenario: Preserve startup hook failures
+    Given an AfterConnect hook that returns an error
+    When Fx starts the pool
+    Then startup preserves the hook error and closes the pool
+
+  # TestFxAfterConnectCancellation
+  Scenario: Cancel a blocked startup hook
+    Given an AfterConnect hook waiting for cancellation
+    When the startup deadline expires
+    Then startup reports the deadline, the hook exits and the pool closes
+
+  # TestFxOptionsOverrideInjectedDefaults
+  Scenario: Choose explicit metrics
+    Given injected metrics and an explicit metrics option
+    When the application queries PostgreSQL
+    Then the explicit observer receives the measurement and the injected observer does not
+
+  # TestPoolHooksLifecycle
+  Scenario: Track connection reuse and disposal
+    Given a pool with acquisition and release hooks
+    When a prepared connection is retained and later discarded
+    Then the session state is visible, BeforeClose sees the discarded PID and the next acquisition replaces it
+
+  # TestPoolPrepareConnOutcomes
+  Scenario Outline: Apply the preparation decision
+    Given PrepareConn returns <keep> and <error> on its first armed call
+    When the pool acquires a connection
+    Then acquisition reports <error> and the original connection is retained according to <keep>
+
+    Examples:
+      | keep  | error            |
+      | true  | nil              |
+      | false | nil              |
+      | true  | prepare rejected |
+      | false | prepare rejected |
+
+  # TestPoolShouldPingDecision
+  Scenario: Check a terminated idle connection
+    Given a backend terminated while idle
+    When the pool reacquires with ShouldPing enabled or disabled
+    Then the backend is replaced on acquisition only when the hook requests a ping
+
+  # TestPoolPrepareConnCancellation
+  Scenario: Cancel preparation
+    Given a connection being prepared
+    When the acquisition context is canceled
+    Then Acquire returns the cancellation error without a connection
+
+  # TestPoolProviderPostgres
+  Scenario: Apply test pool options
+    Given a test pool with an AfterConnect hook
+    When the caller reads application_name
+    Then the session reports pgfx_test_helper
+
+  # TestPoolProviderExplicitStartupPing
+  Scenario: Ping once on explicit startup
+    Given a test pool with startup ping enabled
+    When the provider starts the pool
+    Then the startup ping acquires one connection
+
+  # TestPoolProviderPingFailure
+  Scenario: Reject an unsuccessful test pool startup
+    Given an AfterConnect error during the startup ping
+    When the provider starts the pool
+    Then it preserves the hook error and returns no pool
+
+  # TestPoolProviderCancelled
+  Scenario: Honor test pool cancellation
+    Given a canceled context
+    When the provider starts the pool
+    Then it reports cancellation without returning a pool
+
+  # TestPoolProviderMaxConns
+  Scenario: Resolve the connection limit
+    Given PGFX_TEST_MAX_CONNS is empty, zero, one or two
+    When the provider builds the test pool
+    Then empty and zero use the pgx default while one and two set the requested limit
+
+  # TestTLSHostFallbackIntegration
+  Scenario: Negotiate TLS on the selected host
+    Given primary and fallback PostgreSQL servers with certificates
+    When the client connects directly and through host fallback
+    Then the selected server reports an encrypted session with a TLS version and cipher
+
+  # TestTLSHostFallbackIntegration
+  Scenario: Verify fallback certificates
+    Given a fallback server with a signed certificate
+    When verify-full encounters a mismatched hostname or an untrusted authority
+    Then the error identifies the fallback certificate mismatch or the unknown authority respectively

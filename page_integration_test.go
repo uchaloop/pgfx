@@ -551,14 +551,14 @@ ORDER BY price, id
 			want []key
 			next key
 		}{
-			{[]key{{10, 1}, {10, 2}}, key{10, 2}},
-			{[]key{{10, 3}, {20, 4}}, key{20, 4}},
-			{[]key{{20, 5}}, key{}},
+			{want: []key{{Price: 10, ID: 1}, {Price: 10, ID: 2}}, next: key{Price: 10, ID: 2}},
+			{want: []key{{Price: 10, ID: 3}, {Price: 20, ID: 4}}, next: key{Price: 20, ID: 4}},
+			{want: []key{{Price: 20, ID: 5}}, next: key{}},
 		}
 
 		for _, tt := range tests {
 			cursor := func(k key) key { return k }
-			list, next, more, err := pgfx.FetchCursor(
+			list, next, isMore, err := pgfx.FetchCursor(
 				ctx,
 				q,
 				query,
@@ -569,8 +569,8 @@ ORDER BY price, id
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !slices.Equal(list, tt.want) || next != tt.next || more != (tt.next != key{}) {
-				t.Fatalf("after %v: got %v, next %v, more %t", after, list, next, more)
+			if !slices.Equal(list, tt.want) || next != tt.next || isMore != (tt.next != key{}) {
+				t.Fatalf("after %v: got %v, next %v, more %t", after, list, next, isMore)
 			}
 			after = next
 		}
@@ -600,12 +600,12 @@ ORDER BY i
 `
 
 	cursor := func(row item) int32 { return row.ID }
-	list, next, more, err := pgfx.FetchCursor(ctx, db, query, nil, 1002, cursor)
+	list, next, isMore, err := pgfx.FetchCursor(ctx, db, query, nil, 1002, cursor)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list) != 1002 || next != 1002 || !more {
-		t.Fatalf("got %d rows, next %d, more %t", len(list), next, more)
+	if len(list) != 1002 || next != 1002 || !isMore {
+		t.Fatalf("got %d rows, next %d, more %t", len(list), next, isMore)
 	}
 
 	const invalid = `
@@ -614,9 +614,9 @@ FROM generate_series(1, 3) AS s(i)
 ORDER BY i
 `
 
-	list, next, more, err = pgfx.FetchCursor(ctx, db, invalid, nil, 2, cursor)
-	if err == nil || list != nil || next != 0 || more {
-		t.Fatalf("expected a lookahead scan error, got %v, %d, %t, %v", list, next, more, err)
+	list, next, isMore, err = pgfx.FetchCursor(ctx, db, invalid, nil, 2, cursor)
+	if err == nil || list != nil || next != 0 || isMore {
+		t.Fatalf("expected a lookahead scan error, got %v, %d, %t, %v", list, next, isMore, err)
 	}
 }
 
@@ -648,9 +648,9 @@ func TestPaginationParameters(t *testing.T) {
 			if err != nil || len(list) != 1 || list[0].ID != 7 || total != 1 {
 				t.Fatalf("page %v, total %d, error %v", list, total, err)
 			}
-			list, _, more, err := pgfx.FetchCursor(ctx, conn, query, args, 1, cursor)
-			if err != nil || len(list) != 1 || list[0].ID != 7 || more {
-				t.Fatalf("cursor %v, more %t, error %v", list, more, err)
+			list, _, isMore, err := pgfx.FetchCursor(ctx, conn, query, args, 1, cursor)
+			if err != nil || len(list) != 1 || list[0].ID != 7 || isMore {
+				t.Fatalf("cursor %v, more %t, error %v", list, isMore, err)
 			}
 
 			const countQuery = "SELECT NULL::bigint AS id, 1::bigint AS total"
@@ -671,11 +671,9 @@ func TestPaginationParameters(t *testing.T) {
 }
 
 func BenchmarkPagination(b *testing.B) {
-	if os.Getenv("PGFX_TEST_HOST") == "" {
+	if len(os.Getenv("PGFX_TEST_HOST")) == 0 {
 		b.Skip("PGFX_TEST_HOST is not set")
 	}
-	db := pgfxtest.Pool(b)
-	ctx := b.Context()
 
 	type item struct {
 		ID   int64  `db:"id"`
@@ -690,36 +688,60 @@ func BenchmarkPagination(b *testing.B) {
 		name                string
 		last, limit, offset int64
 	}{
-		{"empty", 0, 1000, 0},
-		{"partial", 10, 1000, 0},
-		{"web", 51, 50, 0},
-		{"full", 1001, 1000, 0},
-		{"count", 10, 1000, 20},
+		{name: "empty", limit: 1000},
+		{name: "partial", last: 10, limit: 1000},
+		{name: "web", last: 51, limit: 50},
+		{name: "full", last: 1001, limit: 1000},
+		{name: "count", last: 10, limit: 1000, offset: 20},
 	}
 	for _, tt := range tests {
 		args := pgx.NamedArgs{"last": tt.last}
 		bounds := page.Bounds{Limit: tt.limit, Offset: tt.offset}
-		for _, kind := range []string{"page", "cursor"} {
-			if kind == "cursor" && tt.offset > 0 {
+		operations := []struct {
+			name     string
+			isCursor bool
+		}{
+			{name: "page"},
+			{name: "cursor", isCursor: true},
+		}
+
+		for _, op := range operations {
+			if op.isCursor && tt.offset > 0 {
 				continue
 			}
-			run := func() error {
-				if kind == "cursor" {
-					if _, _, _, err := pgfx.FetchCursor(ctx, db, fields+source, args, tt.limit, cursor); err != nil {
+
+			prepare := func(b *testing.B) func() error {
+				db := pgfxtest.Pool(b)
+				ctx := b.Context()
+
+				return func() error {
+					if op.isCursor {
+						if _, _, _, err := pgfx.FetchCursor(
+							ctx,
+							db,
+							fields+source,
+							args,
+							tt.limit,
+							cursor,
+						); err != nil {
+							return err
+						}
+
+						return nil
+					}
+
+					const query = fields + ", COUNT(*) OVER () AS total" + source
+
+					if _, _, err := pgfx.FetchPage[item](ctx, db, query, args, bounds); err != nil {
 						return err
 					}
 
 					return nil
 				}
-				const query = fields + ", COUNT(*) OVER () AS total" + source
-
-				if _, _, err := pgfx.FetchPage[item](ctx, db, query, args, bounds); err != nil {
-					return err
-				}
-
-				return nil
 			}
-			b.Run(kind+"/"+tt.name+"/serial", func(b *testing.B) {
+
+			b.Run(op.name+"/"+tt.name+"/serial", func(b *testing.B) {
+				run := prepare(b)
 				b.ReportAllocs()
 				for b.Loop() {
 					if err := run(); err != nil {
@@ -727,8 +749,10 @@ func BenchmarkPagination(b *testing.B) {
 					}
 				}
 			})
-			b.Run(kind+"/"+tt.name+"/parallel", func(b *testing.B) {
+			b.Run(op.name+"/"+tt.name+"/parallel", func(b *testing.B) {
+				run := prepare(b)
 				b.ReportAllocs()
+				b.ResetTimer()
 				b.RunParallel(func(pb *testing.PB) {
 					for pb.Next() {
 						if err := run(); err != nil {

@@ -14,7 +14,8 @@ Feature: Shard migration and replication
   # TestPhysicalReplica
   Scenario: A physical standby serves reads after primary failure
     Given the standby has replayed a write committed after its base backup
-    Then it rejects a locking read
+    When the caller attempts a locking read on the standby
+    Then the standby rejects it
     When the primary is stopped
     Then shard.FetchValue returns the replicated value
     And a write is refused while the primary breaker is open
