@@ -1,13 +1,5 @@
 Feature: PostgreSQL pagination
 
-  # TestFetchPageIntegration, TestOrderIntegration, TestTxFetchPageIntegration
-  Scenario: Public entry points query the selected pool or transaction
-    Given PostgreSQL contains rows matching a query with a deterministic sort order
-    When the caller reads a page through pgfx.FetchPage with a pool
-    Then List and Total match the query results
-    When the caller inserts a matching row in an open transaction and calls pgfx.FetchPage with the transaction
-    Then the result includes the transaction's uncommitted row
-
   # TestPaginationParameters
   Scenario: Preserve typed filters and skip unrelated count columns
     Given all five pgx execution modes
@@ -19,3 +11,94 @@ Feature: PostgreSQL pagination
     Given a page beyond the end of the result
     When the server terminates the first connection during the count lookup
     Then the next pool uses the original bounds and returns the correct count
+
+  # TestFetchPageIntegration
+  Scenario: Read filtered pages without duplicates
+    Given ten matching rows with map data and an excluded row
+    When the pool reads consecutive pages in deterministic order
+    Then the maps decode and every matching ID appears exactly once
+
+  # TestFetchPageIntegration
+  Scenario: Keep the filtered count past the end
+    Given ten matching rows
+    When the pool reads beyond the last page
+    Then the list is empty and the total is ten
+
+  # TestTxFetchPageIntegration
+  Scenario: Read an uncommitted insert
+    Given a row inserted into a transaction-local table
+    When FetchPage uses the same transaction
+    Then the result includes the uncommitted row
+
+  # TestOrderIntegration
+  Scenario: Preserve quoted order text
+    Given five IDs and quoted occurrences of @order
+    When the pool reads descending pages one and four with size two
+    Then the first contains IDs 5 and 4, the fourth is non-nil and empty, and both totals are five
+
+  # TestOrderIntegration
+  Scenario: Apply ascending order inside a transaction
+    Given five IDs and a sortable officeID field
+    When the transaction reads two rows at offset two in ascending order
+    Then the IDs are 3 and 4 and the total is five
+
+  # TestFetchPageFullTextOperator
+  Scenario: Preserve full text search syntax
+    Given a PostgreSQL full text predicate using @@
+    When FetchPage binds the query parameters
+    Then searching for pear returns only ID 2 and a total of one
+
+  # TestEmbeddedStructPaginationIntegration
+  Scenario: Decode embedded fields
+    Given a result mapped to an embedded Go struct
+    When FetchPage separates the count column
+    Then the row data matches the control decoding
+
+  # TestFetchPageTotalIntegration
+  Scenario: Count the result set
+    Given filtered, empty and grouped queries
+    When FetchPage requests pages including offsets past the result
+    Then the total matches the number of output rows for each query
+
+  # TestFetchPageTotalIntegration
+  Scenario: Require the count column
+    Given a query missing its total column
+    When FetchPage reads the result
+    Then the call returns an error
+
+  # TestFetchPageSortIntegration
+  Scenario: Keep a stable order across page boundaries
+    Given scores with ties and NULLs
+    When the caller pages through ascending, descending and explicit NULL orders
+    Then the collected rows match the expected order and each page reports the full count
+
+  # TestFetchCursorCompositeKey
+  Scenario: Resume after a composite key
+    Given five rows ordered by price and ID with repeated prices
+    When the caller advances using both values of the previous cursor
+    Then pages follow tuple order and the last page has no continuation
+
+  # TestFetchCursorLookahead
+  Scenario: Exclude the extra row
+    Given 1003 ordered IDs
+    When FetchCursor requests 1002 rows
+    Then it returns 1002 rows, next ID 1002 and a continuation flag
+
+  # TestFetchCursorLookahead
+  Scenario: Propagate a lookahead scan error
+    Given a NULL ID in the third row of a two-row page
+    When FetchCursor scans the additional row into an integer
+    Then it returns a scan error without a usable continuation
+
+  # TestFetchCursorWithFallbackIntegration
+  Scenario: Resume a cursor through fallback
+    Given an unavailable replica and a working pool
+    When the caller reads the first and last cursor pages
+    Then the first returns IDs 1 and 2 with cursor 2 and the last returns ID 3 without a continuation
+    And the cursor function runs only once across both calls
+
+  # TestPagePlans
+  Scenario: Compare window and split pagination plans
+    Given the populated pagination lab with plan capture enabled
+    When both strategies read first, deep and empty pages
+    Then the results match the expected IDs and totals and EXPLAIN writes JSON plans

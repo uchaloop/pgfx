@@ -1,0 +1,61 @@
+Feature: PostgreSQL availability and recovery
+
+  # TestPingSQLStateNamedPools
+  Scenario: Named monitors
+    Given a default pool and a named replica
+    When the monitors check their pools
+    Then the replica reports 53300 and the primary transitions from available to SQLSTATE 08P01
+
+  # TestPingPoolRecovery
+  Scenario: Recover after pool exhaustion
+    Given a monitor and a pool with one connection
+    When the only connection is held until a failed observation and released
+    Then the monitor reports availability again
+
+  # TestPingPostgresRestart
+  Scenario: Observe a server restart
+    Given a monitor watching a running PostgreSQL instance
+    When PostgreSQL stops and starts again
+    Then the monitor reports failure and then recovery
+
+  # TestPingSQLStateStartupNotFiltered
+  Scenario: Reject a failed startup ping
+    Given a PrepareConn hook returning SQLSTATE 53300 during the startup ping
+    When Fx starts the application
+    Then startup preserves SQLSTATE 53300 and the pool metadata is removed
+
+  # TestBreakerRepeatedStatementTimeoutsIntegration
+  Scenario: Count statement timeouts across acquisitions
+    Given a breaker with a threshold of three
+    When three statements time out despite successful acquisitions
+    Then the breaker stays closed for the first two and opens on the third
+
+  # TestAttemptTransactionCountsOnce
+  Scenario: Count each failed transaction once
+    Given a breaker with a threshold of two
+    When two transaction attempts fail
+    Then the first leaves the breaker closed and the second opens it
+
+  # TestBreakerNetworkTimeoutIntegration
+  Scenario: Account for a socket timeout
+    Given a connection with a network deadline
+    When an operation exceeds the deadline
+    Then the operation reports a network timeout and the breaker opens
+
+  # TestBreakerCancelIntegration
+  Scenario: Ignore caller cancellation
+    Given a closed breaker and a cancelable query
+    When the caller cancels the query
+    Then the caller receives a cancellation error and the breaker stays closed
+
+  # TestBreakerProxyRecoveryIntegration
+  Scenario: Recover through a proxy
+    Given a PostgreSQL connection through a proxy
+    When the proxy interrupts traffic and then restores it
+    Then the breaker opens during the outage and closes after a successful probe
+
+  # TestBreakerPostgresRestart
+  Scenario: Recover after restarting PostgreSQL
+    Given a running server and an enabled breaker
+    When the server stops and restarts
+    Then failed attempts open the breaker and a successful probe closes it

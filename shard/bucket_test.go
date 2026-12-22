@@ -37,11 +37,14 @@ func TestModuloBuckets(t *testing.T) {
 }
 
 func TestModuloBucketsRejectsNarrow(t *testing.T) {
-	defer func() {
-		assert.NotNil(t, recover())
-	}()
+	if strconv.IntSize <= 32 {
+		t.Skip("bucket count must exceed the int32 range")
+	}
 
-	shard.MakeModuloBuckets[int32](1 << 40)
+	count := int64(1) << 40
+	require.Panics(t, func() {
+		shard.MakeModuloBuckets[int32](int(count))
+	})
 }
 
 func TestStringBucketsStable(t *testing.T) {

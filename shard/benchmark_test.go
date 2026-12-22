@@ -67,10 +67,16 @@ func BenchmarkEach(b *testing.B) {
 	dbs := makeDBs(b, defaultBreaker, "a", "b", "c", "d")
 	router := makeRouter(b, dbs, makeLayout(b, 1, 4, "a:a;b:b;c:c;d:d", "a:0;b:1;c:2;d:3"))
 	visit := func(context.Context, shard.Shard) error { return nil }
-	for _, tt := range []struct {
+	tests := []struct {
 		name  string
 		limit int
-	}{{"serial", 1}, {"bounded", 2}, {"all", 0}} {
+	}{
+		{name: "serial", limit: 1},
+		{name: "bounded", limit: 2},
+		{name: "all"},
+	}
+
+	for _, tt := range tests {
 		b.Run(tt.name, func(b *testing.B) {
 			for b.Loop() {
 				if err := router.Each(b.Context(), tt.limit, visit); err != nil {
@@ -85,16 +91,32 @@ func BenchmarkMakeLayout(b *testing.B) {
 	tests := []struct {
 		name           string
 		nodes, buckets int
-		invalid        bool
+		invalidate     func(*testing.B, *shard.LayoutConfig)
 	}{
-		{"small", 6, 1024, false},
-		{"medium", 256, 16384, false},
-		{"many", 4096, 65536, false},
-		{"max", 6, 1 << 20, false},
-		{"unknown", 6, 1 << 20, true},
-		{"outside", 6, 1024, true},
-		{"overlap", 6, 1024, true},
+		{name: "small", nodes: 6, buckets: 1024},
+		{name: "medium", nodes: 256, buckets: 16384},
+		{name: "many", nodes: 4096, buckets: 65536},
+		{name: "max", nodes: 6, buckets: 1 << 20},
+		{
+			name: "unknown", nodes: 6, buckets: 1 << 20,
+			invalidate: func(_ *testing.B, cfg *shard.LayoutConfig) { cfg.Ranges[0].Shard = "ghost" },
+		},
+		{
+			name: "outside", nodes: 6, buckets: 1024,
+			invalidate: func(b *testing.B, cfg *shard.LayoutConfig) {
+				ranges := make([]string, 200)
+				for i := range ranges {
+					ranges[i] = fmt.Sprint(cfg.Buckets + 2*i)
+				}
+				cfg.Ranges = append(cfg.Ranges, parseRanges(b, "s00000:"+strings.Join(ranges, ","))...)
+			},
+		},
+		{
+			name: "overlap", nodes: 6, buckets: 1024,
+			invalidate: func(_ *testing.B, cfg *shard.LayoutConfig) { cfg.Ranges = append(cfg.Ranges, cfg.Ranges[0]) },
+		},
 	}
+
 	for _, tt := range tests {
 		b.Run(tt.name, func(b *testing.B) {
 			cfg := shard.LayoutConfig{Buckets: tt.buckets}
@@ -107,21 +129,14 @@ func BenchmarkMakeLayout(b *testing.B) {
 			}
 			rng := rand.New(rand.NewPCG(1, 2))
 			rng.Shuffle(len(cfg.Nodes), func(i, j int) { cfg.Nodes[i], cfg.Nodes[j] = cfg.Nodes[j], cfg.Nodes[i] })
-			switch tt.name {
-			case "unknown":
-				cfg.Ranges[0].Shard = "ghost"
-			case "outside":
-				ranges := make([]string, 200)
-				for i := range ranges {
-					ranges[i] = fmt.Sprint(tt.buckets + 2*i)
-				}
-				cfg.Ranges = append(cfg.Ranges, parseRanges(b, "s00000:"+strings.Join(ranges, ","))...)
-			case "overlap":
-				cfg.Ranges = append(cfg.Ranges, cfg.Ranges[0])
+			isInvalid := tt.invalidate != nil
+			if isInvalid {
+				tt.invalidate(b, &cfg)
 			}
+
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, err := shard.MakeLayout(cfg); (err != nil) != tt.invalid {
+				if _, err := shard.MakeLayout(cfg); (err != nil) != isInvalid {
 					b.Fatalf("unexpected layout result: %v", err)
 				}
 			}

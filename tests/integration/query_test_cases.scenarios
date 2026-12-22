@@ -1,13 +1,74 @@
 Feature: PostgreSQL query results
 
   # TestFetchOptionalRowPostgres
-  Scenario: Optional rows in PostgreSQL
-    Given a query with a variable number of matches
-    When the application calls FetchOptionalRow
-    Then zero matches produce nil and multiple matches produce pgx.ErrTooManyRows
+  Scenario Outline: Decode optional rows in a pool and a transaction
+    Given a query returning <rows>
+    When FetchOptionalRow runs through the pool and through an open transaction
+    Then both calls return <result>
 
-  # TestPingSQLStateNamedPools
-  Scenario: Named monitors
-    Given a default pool and a named replica
-    When the monitors check their pools
-    Then each monitor reports the state of its own pool
+    Examples:
+      | rows                 | result                         |
+      | a single ID of 7     | a row with ID 7 and no error   |
+      | no rows              | nil and no error               |
+      | two rows             | nil and pgx.ErrTooManyRows     |
+      | a nonnumeric text ID | nil and a decoding error       |
+
+  # TestFetchOptionalRowPostgres
+  Scenario: Preserve the strict empty result contract
+    Given a query with no matching rows
+    When FetchRow runs through the pool and through a transaction
+    Then both calls report pgx.ErrNoRows
+
+  # TestFetchOptionalRowPostgres
+  Scenario: Propagate cancellation
+    Given an already canceled context
+    When FetchOptionalRow runs through the pool
+    Then the result is nil and the error matches context.Canceled
+
+  # TestFetchOptionalValueNullablePostgres
+  Scenario: Distinguish no match, NULL and zero
+    Given a nullable bigint destination
+    When FetchOptionalValue reads no row, SQL NULL and zero
+    Then the results are a nil pointer, an invalid Int8 and a valid zero respectively
+
+  # TestReadFallbackUnavailableReplica
+  Scenario: Read through the available pool
+    Given an unavailable replica followed by a healthy pool
+    When the caller retries scalar, row, list, optional and page reads
+    Then the healthy pool supplies the expected values, missing result and page total
+
+  # TestDocumentationExamples
+  Scenario: Run documentation examples
+    Given a reachable PostgreSQL server
+    When the test invokes the query, pagination, batch, transaction, metrics and fallback examples
+    Then each example completes without a panic
+
+  # TestErrorClassificationPostgres
+  Scenario: Classify wrapped server errors
+    Given constraint violations and invalid PostgreSQL input
+    When the caller wraps each database error
+    Then the SQLSTATE and classification survive wrapping and the named constraint is preserved
+
+  # TestErrorClassificationPostgres
+  Scenario: Escape patterns for PostgreSQL
+    Given literal search values containing pattern syntax
+    When PostgreSQL evaluates escaped LIKE and ILIKE predicates
+    Then literal matching and case-insensitive matching return the expected results
+
+  # TestQueryMetricsIntegration
+  Scenario: Observe batch and copy completion
+    Given a metrics observer with or without tracing
+    When the caller closes a batch repeatedly and copies three rows
+    Then one batch observation and one copy observation are recorded
+
+  # TestQueryMetricsIntegration
+  Scenario: Observe failures once
+    Given a failing batch or COPY operation
+    When the client receives the error
+    Then the operation emits one matching error observation and a failed batch leaves no committed rows
+
+  # TestQueryMetricsIntegration
+  Scenario: Respect native tracing boundaries
+    Given a statement that fails during description before tracing hooks run
+    When the caller executes the statement
+    Then the error is returned without a spurious metric

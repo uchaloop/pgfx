@@ -104,7 +104,7 @@ func TestRangeSpecText(t *testing.T) {
 }
 
 func TestLayoutConfigEnvShape(t *testing.T) {
-	layout := makeLayout(t, 1, 1024, "node1:node1;node3:node3|node3-replica-1", "node1:0-511;node3:512-1023")
+	layout := makeLayout(t, 1, 1024, "node3:node3|node3-replica-1;node1:node1", "node1:0-511;node3:512-1023")
 
 	assert.Equal(t, []string{"node1", "node3"}, layout.Shards())
 }
@@ -263,7 +263,10 @@ func TestLayoutConfigValidate(t *testing.T) {
 	require.Equal(t, errMake.Error(), errValidate.Error())
 
 	valid := shard.LayoutConfig{Buckets: 4, Nodes: parseNodes(t, "a:a"), Ranges: parseRanges(t, "a:0-3")}
-	assert.NoError(t, valid.Validate())
+	require.NoError(t, valid.Validate())
+
+	_, err := shard.MakeLayout(valid)
+	require.NoError(t, err)
 }
 
 func TestLayoutConfigJSONShape(t *testing.T) {
@@ -274,6 +277,16 @@ func TestLayoutConfigJSONShape(t *testing.T) {
 	layout, err := shard.MakeLayout(cfg)
 	require.NoError(t, err)
 	assert.EqualValues(t, 7, layout.Version())
+	assert.Equal(t, 4, layout.Buckets())
+	assert.Equal(t, []string{"a"}, layout.Shards())
+
+	router := makeRouter(t, makeDBs(t, defaultBreaker, "a"), layout)
+	for _, key := range []int64{0, 3} {
+		route, err := router.Route(key)
+		require.NoError(t, err)
+		assert.EqualValues(t, key, route.Bucket)
+		assert.Equal(t, []string{"a"}, shardNames(route.Writes))
+	}
 }
 
 func TestLayoutLimitsAndIdentity(t *testing.T) {
@@ -293,9 +306,12 @@ func TestLayoutLimitsAndIdentity(t *testing.T) {
 }
 
 func TestLayoutInvalidCoverage(t *testing.T) {
-	tests := []struct{ name, ranges, want string }{
-		{"outside", "a:0,2,4,6,8", "outside"},
-		{"unknown", "ghost:0;ghost:0", "unknown shard ghost"},
+	tests := []struct {
+		name, ranges, want string
+		isSingle           bool
+	}{
+		{name: "outside", ranges: "a:0,2,4,6,8", want: "outside", isSingle: true},
+		{name: "unknown", ranges: "ghost:0;ghost:0", want: "unknown shard ghost"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -309,7 +325,7 @@ func TestLayoutInvalidCoverage(t *testing.T) {
 			require.ErrorContains(t, err, tt.want)
 			require.NotContains(t, err.Error(), "not assigned")
 			require.NotContains(t, err.Error(), "overlap")
-			if tt.name == "outside" {
+			if tt.isSingle {
 				require.Equal(t, 1, strings.Count(err.Error(), tt.want))
 			}
 		})

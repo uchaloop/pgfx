@@ -290,12 +290,20 @@ func TestFetchListsEmptyResult(t *testing.T) {
 }
 
 func TestFetchValuesDiscardsPartialResult(t *testing.T) {
-	for _, stage := range []string{"scan", "iteration"} {
-		t.Run(stage, func(t *testing.T) {
+	tests := []struct {
+		name          string
+		isScanFailure bool
+	}{
+		{name: "scan", isScanFailure: true},
+		{name: "iteration"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			errExpected := errors.New("row failed")
 			rows := makeFakeRows([]string{"id"}, []any{int64(1)}, []any{int64(2)})
 			q := fakeQuerier{rows: rows}
-			if stage == "scan" {
+			if tt.isScanFailure {
 				rows.errScan = errExpected
 				rows.scanErrAt = 2
 			} else {
@@ -543,31 +551,30 @@ func BenchmarkFetchOptional(b *testing.B) {
 		ID int64 `db:"id"`
 	}
 
-	for _, name := range []string{"row", "value"} {
-		b.Run(name, func(b *testing.B) {
-			rows := makeFakeRows([]string{"id"}, []any{int64(42)})
-			q := &fakeQuerier{rows: rows}
-			ctx := b.Context()
-			b.ReportAllocs()
-			if name == "row" {
-				for b.Loop() {
-					rows.index, rows.isClosed = 0, false
-					v, err := FetchOptionalRow[item](ctx, q, "SELECT")
-					if err != nil || v == nil || v.ID != 42 {
-						b.Fatal(v, err)
-					}
-				}
-
-				return
+	b.Run("row", func(b *testing.B) {
+		rows := makeFakeRows([]string{"id"}, []any{int64(42)})
+		q := &fakeQuerier{rows: rows}
+		ctx := b.Context()
+		b.ReportAllocs()
+		for b.Loop() {
+			rows.index, rows.isClosed = 0, false
+			v, err := FetchOptionalRow[item](ctx, q, "SELECT")
+			if err != nil || v == nil || v.ID != 42 {
+				b.Fatal(v, err)
 			}
-
-			for b.Loop() {
-				rows.index, rows.isClosed = 0, false
-				v, err := FetchOptionalValue[int64](ctx, q, "SELECT")
-				if err != nil || v == nil || *v != 42 {
-					b.Fatal(v, err)
-				}
+		}
+	})
+	b.Run("value", func(b *testing.B) {
+		rows := makeFakeRows([]string{"id"}, []any{int64(42)})
+		q := &fakeQuerier{rows: rows}
+		ctx := b.Context()
+		b.ReportAllocs()
+		for b.Loop() {
+			rows.index, rows.isClosed = 0, false
+			v, err := FetchOptionalValue[int64](ctx, q, "SELECT")
+			if err != nil || v == nil || *v != 42 {
+				b.Fatal(v, err)
 			}
-		})
-	}
+		}
+	})
 }

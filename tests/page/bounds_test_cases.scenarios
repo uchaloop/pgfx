@@ -1,11 +1,30 @@
 Feature: Page bounds
 
-  # TestMakeBounds, TestMakeBoundsRejectsInput
-  Scenario: Page numbers start at one
-    Given a request for page 3 with a page size of 20
-    When MakeBounds is called
-    Then Limit is 20 and Offset is 40
-    And errors.Is matches ErrBounds if the page number or size is nonpositive or the offset overflows
+  # TestMakeBounds
+  Scenario Outline: Compute a representable offset
+    Given page <number> with size <size>
+    When MakeBounds computes the bounds
+    Then Limit is <size> and Offset is <offset>
+
+    Examples:
+      | number             | size | offset              |
+      | 1                  | 20   | 0                   |
+      | 3                  | 20   | 40                  |
+      | 922337203685477581 | 10   | 9223372036854775800 |
+
+  # TestMakeBoundsRejectsInput
+  Scenario Outline: Reject invalid input or an overflowing offset
+    Given page <number> with size <size>
+    When MakeBounds computes the bounds
+    Then the bounds are zero and the error matches ErrBounds
+
+    Examples:
+      | number             | size |
+      | 0                  | 20   |
+      | 1                  | 0    |
+      | -1                 | 5    |
+      | 1                  | -5   |
+      | 922337203685477582 | 10   |
 
   # TestBoundsOrderBy
   Scenario: Validate before rendering

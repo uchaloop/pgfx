@@ -44,13 +44,24 @@ for public API documentation, build and tool directives, and executable
 example output. Use isolated dependencies for unit tests. In the core module,
 keep PostgreSQL checks behind the integration build tag.
 
-CI compares the specifications with the top-level tests listed by Go in the
-default build of each module. It checks references and the order of Given,
-When and Then. Review the inputs and expected results against the assertions
-when changing either file. Benchmarks, examples, fuzz targets and subtests do
-not require separate entries. Files directly under `tests/integration` describe the root
-module's PostgreSQL tests behind the integration build tag. These files are
-excluded from both checks. Each nested test package keeps its own scenarios.
+CI checks references in both directions and the order of Given, When and Then.
+Start with one `Given`, followed by one or more `When` and `Then` pairs.
+Use `And` to extend the preceding step. End each `Scenario Outline` with one
+`Examples:` table containing a header and at least one data row. Column names
+must match the placeholders exactly, including case and internal spaces.
+Columns may appear in any order. Keep the same number of cells in each row,
+including empty values. Separate comparison operators with spaces.
+Review each scenario and each Examples row against the test inputs and assertions.
+Benchmarks, examples, fuzz targets and subtests do not require separate entries.
+
+- Describe default root module tests under `tests`, outside `tests/integration`.
+- Describe tests added by `-tags=integration` directly in `tests/integration/*.scenarios`.
+  The tagged build must retain every default test in its original package.
+- Keep scenarios for the nested module in its package directories under `tests/integration`.
+
+The checker uses `go test -json -list '^Test'` for each build. Listing runs
+package initialization and TestMain, so keep PostgreSQL setup inside the tests.
+Use distinct test names across packages and build variants within each module.
 
 ## Local checks
 
@@ -59,6 +70,7 @@ export GOWORK=off
 gofmt -l .
 go mod tidy -diff
 go run ./scripts/check-scenarios.go
+go test scripts/check-scenarios.go scripts/check-scenarios_test.go
 go vet ./...
 go vet -tags=integration ./...
 go install honnef.co/go/tools/cmd/staticcheck@v0.8.2

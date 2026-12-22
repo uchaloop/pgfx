@@ -180,11 +180,13 @@ func testQueryMetricsIntegration(t *testing.T, opts ...Option) {
 
 	tests := []struct {
 		name        string
+		queryName   string
 		batch       *pgx.Batch
 		errExpected error
 	}{
 		{
-			name: "early_error",
+			name:      "early_error",
+			queryName: "batch_early",
 			batch: func() *pgx.Batch {
 				b := &pgx.Batch{}
 				b.Queue("SELECT 1", failedMetricsRewriter{err: errRewrite})
@@ -195,11 +197,13 @@ func testQueryMetricsIntegration(t *testing.T, opts ...Option) {
 		},
 		{
 			name:        "execution_error",
+			queryName:   "batch_execution",
 			batch:       makeBatch("INSERT INTO "+table+" VALUES (10)", "INSERT INTO "+table+" VALUES (10)"),
 			errExpected: nil,
 		},
 		{
-			name: "scan_error",
+			name:      "scan_error",
+			queryName: "batch_scan",
 			batch: func() *pgx.Batch {
 				b := makeBatch("SELECT 'not-an-integer'::text")
 				b.QueuedQueries[0].QueryRow(func(row pgx.Row) error {
@@ -213,7 +217,8 @@ func testQueryMetricsIntegration(t *testing.T, opts ...Option) {
 			errExpected: nil,
 		},
 		{
-			name: "callback_error",
+			name:      "callback_error",
+			queryName: "batch_callback",
 			batch: func() *pgx.Batch {
 				b := makeBatch("SELECT 1")
 				b.QueuedQueries[0].Exec(func(pgconn.CommandTag) error { return errCallback })
@@ -226,7 +231,7 @@ func testQueryMetricsIntegration(t *testing.T, opts ...Option) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			br := db.SendBatch(WithQueryName(ctx, tt.name), tt.batch)
+			br := db.SendBatch(WithQueryName(ctx, tt.queryName), tt.batch)
 			defer br.Close()
 
 			for range 2 {
@@ -241,7 +246,7 @@ func testQueryMetricsIntegration(t *testing.T, opts ...Option) {
 			var matchedMetrics []QueryMetric
 
 			for _, m := range metrics {
-				if m.Name == tt.name {
+				if m.Name == tt.queryName {
 					matchedMetrics = append(matchedMetrics, m)
 				}
 			}

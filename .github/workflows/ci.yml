@@ -88,7 +88,7 @@ jobs:
           staticcheck ./...
           staticcheck -tags=integration ./...
 
-      - name: Check unit test scenarios
+      - name: Check unit and PostgreSQL test scenarios
         run: go run ./scripts/check-scenarios.go
 
       - name: Test

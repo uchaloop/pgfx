@@ -116,11 +116,12 @@ func TestFxAfterConnectTypes(t *testing.T) {
 	}()
 
 	tests := []struct {
-		name       string
-		connection *pgxpool.Pool
+		name                string
+		connection          *pgxpool.Pool
+		wantApplicationName string
 	}{
-		{name: "primary", connection: primary},
-		{name: "replica", connection: replica},
+		{name: "primary", connection: primary, wantApplicationName: "primary"},
+		{name: "replica", connection: replica, wantApplicationName: "replica"},
 	}
 
 	for _, tt := range tests {
@@ -158,7 +159,7 @@ func TestFxAfterConnectTypes(t *testing.T) {
 							t.Fatal(err)
 						}
 
-						if name != tt.name {
+						if name != tt.wantApplicationName {
 							t.Fatalf("hook leaked across pools: %q", name)
 						}
 					}

@@ -213,27 +213,46 @@ func TestCollectPageRequiresTotal(t *testing.T) {
 }
 
 func TestCollectPageReturnsQueryError(t *testing.T) {
+	const (
+		queryStage = iota
+		metadataStage
+		scanStage
+		iterationStage
+		secondQueryStage
+	)
+
 	errFailure := errors.New("page failure")
-	for _, stage := range []string{"query", "metadata", "scan", "iteration", "second query"} {
-		t.Run(stage, func(t *testing.T) {
+	tests := []struct {
+		name  string
+		stage int
+	}{
+		{name: "query", stage: queryStage},
+		{name: "metadata", stage: metadataStage},
+		{name: "scan", stage: scanStage},
+		{name: "iteration", stage: iterationStage},
+		{name: "second query", stage: secondQueryStage},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			rows := makeFakeRows([]string{"id", "total"}, []any{int64(1), int64(2)}, []any{int64(2), int64(2)})
 			var calls int
 
 			q := pageProbe(func(context.Context, string, ...any) (pgx.Rows, error) {
 				calls++
-				switch stage {
-				case "query":
+				switch tt.stage {
+				case queryStage:
 					return nil, errFailure
-				case "metadata":
+				case metadataStage:
 					rows.fields = nil
 					rows.err = errFailure
-				case "scan", "iteration":
+				case scanStage, iterationStage:
 					return &pageRowsWithError{
 						fakeRows:              rows,
 						errFailure:            errFailure,
-						isScanFailureExpected: stage == "scan",
+						isScanFailureExpected: tt.stage == scanStage,
 					}, nil
-				case "second query":
+				case secondQueryStage:
 					if calls == 2 {
 						return nil, errFailure
 					}
@@ -248,12 +267,12 @@ func TestCollectPageReturnsQueryError(t *testing.T) {
 			require.Nil(t, got)
 			require.EqualValues(t, 0, total)
 			wantCalls := 1
-			if stage == "second query" {
+			if tt.stage == secondQueryStage {
 				wantCalls = 2
 			}
 
 			require.Equal(t, wantCalls, calls)
-			if stage != "query" {
+			if tt.stage != queryStage {
 				assert.True(t, rows.isClosed)
 			}
 		})
@@ -392,10 +411,10 @@ func TestFetchCursor(t *testing.T) {
 		count int
 		want  []pageItem
 	}{
-		{"empty", 0, []pageItem{}},
-		{"partial", 1, []pageItem{{-1}}},
-		{"exact", 2, []pageItem{{-1}, {0}}},
-		{"more", 3, []pageItem{{-1}, {0}}},
+		{name: "empty", want: []pageItem{}},
+		{name: "partial", count: 1, want: []pageItem{{ID: -1}}},
+		{name: "exact", count: 2, want: []pageItem{{ID: -1}, {ID: 0}}},
+		{name: "more", count: 3, want: []pageItem{{ID: -1}, {ID: 0}}},
 	}
 
 	for _, tt := range tests {
@@ -412,7 +431,7 @@ func TestFetchCursor(t *testing.T) {
 			})
 			var calls int
 
-			list, next, more, err := FetchCursor(t.Context(), q, query, args, 2, func(item pageItem) int64 {
+			list, next, isMore, err := FetchCursor(t.Context(), q, query, args, 2, func(item pageItem) int64 {
 				calls++
 				assert.Equal(t, tt.want[1], item)
 
@@ -421,7 +440,7 @@ func TestFetchCursor(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, list)
 			assert.Zero(t, next)
-			assert.Equal(t, tt.count > 2, more)
+			assert.Equal(t, tt.count > 2, isMore)
 			assert.Equal(t, pgx.NamedArgs{"after": int64(-2)}, args)
 			assert.True(t, rows.isClosed)
 			if tt.count > 2 {
@@ -437,11 +456,11 @@ func TestFetchCursor(t *testing.T) {
 func TestFetchCursorInvalidInput(t *testing.T) {
 	cursor := func(item pageItem) int64 { return item.ID }
 	for _, limit := range []int64{-1, 0, math.MaxInt64} {
-		list, next, more, err := FetchCursor(t.Context(), nil, "", nil, limit, cursor)
+		list, next, isMore, err := FetchCursor(t.Context(), nil, "", nil, limit, cursor)
 		require.ErrorIs(t, err, page.ErrBounds)
 		assert.Nil(t, list)
 		assert.Zero(t, next)
-		assert.False(t, more)
+		assert.False(t, isMore)
 	}
 	for _, args := range []pgx.NamedArgs{nil, {"id": 1, "unused": 2}} {
 		_, _, _, err := FetchCursor(t.Context(), nil, "SELECT @id AS id", args, 1, cursor)
@@ -453,31 +472,53 @@ func TestFetchCursorInvalidInput(t *testing.T) {
 }
 
 func TestFetchCursorErrors(t *testing.T) {
+	const (
+		queryStage = iota
+		scanStage
+		iterationStage
+	)
+
 	failure := errors.New("cursor failure")
-	for _, stage := range []string{"query", "scan", "iteration"} {
-		t.Run(stage, func(t *testing.T) {
+	tests := []struct {
+		name  string
+		stage int
+	}{
+		{name: "query", stage: queryStage},
+		{name: "scan", stage: scanStage},
+		{name: "iteration", stage: iterationStage},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			rows := makeFakeRows([]string{"id"}, []any{int64(1)}, []any{int64(2)})
 			q := pageProbe(func(context.Context, string, ...any) (pgx.Rows, error) {
-				if stage == "query" {
+				if tt.stage == queryStage {
 					return nil, failure
 				}
 
 				return &pageRowsWithError{
 					fakeRows:              rows,
 					errFailure:            failure,
-					isScanFailureExpected: stage == "scan",
+					isScanFailureExpected: tt.stage == scanStage,
 				}, nil
 			})
-			list, next, more, err := FetchCursor(t.Context(), q, "SELECT id FROM items", nil, 1, func(pageItem) int64 {
-				t.Fatal("unexpected cursor call")
+			list, next, isMore, err := FetchCursor(
+				t.Context(),
+				q,
+				"SELECT id FROM items",
+				nil,
+				1,
+				func(pageItem) int64 {
+					t.Fatal("unexpected cursor call")
 
-				return 0
-			})
+					return 0
+				},
+			)
 			require.ErrorIs(t, err, failure)
 			assert.Nil(t, list)
 			assert.Zero(t, next)
-			assert.False(t, more)
-			if stage != "query" {
+			assert.False(t, isMore)
+			if tt.stage != queryStage {
 				assert.True(t, rows.isClosed)
 			}
 		})
@@ -490,10 +531,10 @@ func TestPageCapacity(t *testing.T) {
 		total, offset int64
 		want          int
 	}{
-		{"last page", 100, 90, 10},
-		{"large count", math.MaxInt64, 0, 1000},
-		{"negative count", math.MinInt64, 1, 1000},
-		{"inconsistent count", 1, 0, 2},
+		{name: "last page", total: 100, offset: 90, want: 10},
+		{name: "large count", total: math.MaxInt64, want: 1000},
+		{name: "negative count", total: math.MinInt64, offset: 1, want: 1000},
+		{name: "inconsistent count", total: 1, want: 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -529,8 +570,27 @@ func TestPaginationEmptyCapacity(t *testing.T) {
 }
 
 func TestPageCountScan(t *testing.T) {
-	for _, stage := range []string{"skip", "missing", "extra", "scan", "iteration"} {
-		t.Run(stage, func(t *testing.T) {
+	const (
+		skipStage = iota
+		missingStage
+		extraStage
+		scanStage
+		iterationStage
+	)
+
+	tests := []struct {
+		name  string
+		stage int
+	}{
+		{name: "skip", stage: skipStage},
+		{name: "missing", stage: missingStage},
+		{name: "extra", stage: extraStage},
+		{name: "scan", stage: scanStage},
+		{name: "iteration", stage: iterationStage},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			rows := makeFakeRows([]string{"id", "total"}, []any{"unused", int64(7)})
 			failure := errors.New("count failure")
 			var calls int
@@ -540,14 +600,14 @@ func TestPageCountScan(t *testing.T) {
 				if calls == 1 {
 					return makeFakeRows([]string{"id", "total"}), nil
 				}
-				switch stage {
-				case "missing":
+				switch tt.stage {
+				case missingStage:
 					rows.fields = nil
-				case "extra":
+				case extraStage:
 					rows.values = append(rows.values, rows.values[0])
-				case "scan":
+				case scanStage:
 					rows.errScan = failure
-				case "iteration":
+				case iterationStage:
 					return &pageRowsWithError{fakeRows: rows, errFailure: failure}, nil
 				}
 
@@ -556,7 +616,7 @@ func TestPageCountScan(t *testing.T) {
 			list, total, err := FetchPage[pageItem](t.Context(), q, "SELECT", nil, page.Bounds{Limit: 2, Offset: 10})
 			require.Equal(t, 2, calls)
 			require.True(t, rows.isClosed)
-			if stage == "skip" {
+			if tt.stage == skipStage {
 				require.NoError(t, err)
 				require.Equal(t, []pageItem{}, list)
 				require.EqualValues(t, 7, total)
@@ -564,7 +624,7 @@ func TestPageCountScan(t *testing.T) {
 				return
 			}
 			require.Error(t, err)
-			if stage == "scan" || stage == "iteration" {
+			if tt.stage == scanStage || tt.stage == iterationStage {
 				require.ErrorIs(t, err, failure)
 			}
 			require.Nil(t, list)
