@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/exaring/otelpgx v0.14.0
 	github.com/jackc/pgerrcode v0.0.0-20250907135507-afb5586c32a6
-	github.com/jackc/pgx/v5 v5.13.0
+	github.com/jackc/pgx/v5 v5.14.0
 	github.com/jackc/puddle/v2 v2.2.4
 	github.com/stretchr/testify v1.12.1
 	github.com/uchaloop/secret/v2 v2.2.0
